@@ -48,3 +48,24 @@ func TestRequestBinderRejectsOversizedBodyWithoutExecutingHandler(t *testing.T) 
 		t.Fatalf("err=%v", err)
 	}
 }
+
+func TestRequestBinderExcludesQuoteReferenceHeader(t *testing.T) {
+	request := httptest.NewRequest(http.MethodPost, "https://provider.example/research", strings.NewReader(`{"q":1}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(QuoteIDHeader, "qt_a")
+	binder := RequestBinder{SemanticHeaders: []string{"Content-Type", QuoteIDHeader}}
+	first, err := binder.Bind(request, "svc_research", 3, "https://provider.example/research")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request2 := httptest.NewRequest(http.MethodPost, "https://provider.example/research", strings.NewReader(`{"q":1}`))
+	request2.Header.Set("Content-Type", "application/json")
+	request2.Header.Set(QuoteIDHeader, "qt_b")
+	second, err := binder.Bind(request2, "svc_research", 3, "https://provider.example/research")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.RequestHash != second.RequestHash {
+		t.Fatalf("quote id header must not change request hash")
+	}
+}

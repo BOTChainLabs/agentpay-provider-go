@@ -21,6 +21,11 @@ const (
 	CodeFulfillmentResultMissing  Code = "FULFILLMENT_RESULT_MISSING"
 	CodeFulfillmentResultInvalid  Code = "FULFILLMENT_RESULT_INVALID"
 	CodeFulfillmentCompletionWait Code = "FULFILLMENT_COMPLETION_PENDING"
+	CodeQuoteExpired              Code = "QUOTE_EXPIRED"
+	CodeQuoteNotFound             Code = "QUOTE_NOT_FOUND"
+	CodeQuoteBindingMismatch      Code = "QUOTE_BINDING_MISMATCH"
+	CodeQuoteClientInvalid        Code = "QUOTE_CLIENT_INVALID"
+	CodeFrozenSettlementNotFound  Code = "FROZEN_SETTLEMENT_NOT_FOUND"
 )
 
 var (
@@ -55,6 +60,18 @@ var (
 	ErrFulfillmentResultInvalid   = errors.New("履约结果无效")
 	ErrFulfillmentResultConflict  = errors.New("履约结果与已保存结果冲突")
 	ErrFulfillmentExecutorInvalid = errors.New("履约执行器无效")
+	// ErrQuoteExpired 表示权威报价已过期且尚未建单；调用方可重新授权。
+	ErrQuoteExpired = errors.New("报价已过期")
+	// ErrQuoteNotFound 表示报价引用无法解析。
+	ErrQuoteNotFound = errors.New("报价不存在")
+	// ErrQuoteBindingMismatch 表示报价与请求摘要 / 金额 / 资源绑定不一致。
+	ErrQuoteBindingMismatch = errors.New("报价绑定不匹配")
+	// ErrQuoteClientInvalid 表示报价客户端入参或 stub 响应不可信。
+	ErrQuoteClientInvalid = errors.New("报价客户端配置或响应无效")
+	// ErrFrozenSettlementNotFound 表示报价不可读且尚无已建单冻结快照。
+	ErrFrozenSettlementNotFound = errors.New("冻结结算快照不存在")
+	// ErrFrozenSettlementInvalid 表示冻结快照字段不可信。
+	ErrFrozenSettlementInvalid = errors.New("冻结结算快照无效")
 )
 
 // SDKError 仅保留可安全返回 HTTP 调用方的错误事实。原始原因可通过 Unwrap
@@ -95,6 +112,18 @@ func classifyError(err error) *SDKError {
 		return &SDKError{Code: CodeAgentAuthMetadataInvalid, Retryable: false, Cause: err}
 	case errors.Is(err, ErrPaymentProfileUnsupported):
 		return &SDKError{Code: CodePaymentProfileUnsupported, Retryable: false, Cause: err}
+	case errors.Is(err, ErrQuoteExpired):
+		return &SDKError{Code: CodeQuoteExpired, Retryable: false, Cause: err}
+	case errors.Is(err, ErrQuoteNotFound):
+		return &SDKError{Code: CodeQuoteNotFound, Retryable: false, Cause: err}
+	case errors.Is(err, ErrQuoteBindingMismatch):
+		return &SDKError{Code: CodeQuoteBindingMismatch, Retryable: false, Cause: err}
+	case errors.Is(err, ErrQuoteClientInvalid):
+		return &SDKError{Code: CodeQuoteClientInvalid, Retryable: false, Cause: err}
+	case errors.Is(err, ErrFrozenSettlementNotFound):
+		return &SDKError{Code: CodeFrozenSettlementNotFound, Retryable: false, Cause: err}
+	case errors.Is(err, ErrFrozenSettlementInvalid):
+		return &SDKError{Code: CodeQuoteBindingMismatch, Retryable: false, Cause: err}
 	default:
 		return &SDKError{Code: CodeConfigUnavailable, Retryable: true, Cause: err}
 	}

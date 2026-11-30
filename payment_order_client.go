@@ -34,8 +34,11 @@ type ConfirmedSettlementReader interface {
 }
 
 type PreparePaymentOrderInput struct {
-	ServiceID         string
-	ConfigVersion     int
+	ServiceID     string
+	ConfigVersion int
+	// QuoteID 是动态报价引用；固定价路径留空。
+	// TODO(dev-B, wait-X402-04): assert Prepare consumes frozen order snapshot from A
+	QuoteID           string
 	PaymentIdentifier string
 	PaymentSignature  string
 	Request           RequestBinding
@@ -124,9 +127,13 @@ func (c *HTTPPaymentOrderClient) Prepare(ctx context.Context, input PreparePayme
 		input.Request.Method == "" || input.Request.ResourceURL == "" || len(input.Request.RequestHash) != 64 || input.Request.RequestHashVersion != requestHashVersionV1 || !validAgentAuth(input.AgentAuth) {
 		return PreparedPaymentOrder{}, ErrPaymentOrderClientInvalid
 	}
+	if quoteID := strings.TrimSpace(input.QuoteID); quoteID != "" && !validPaymentIdentifier(quoteID) {
+		return PreparedPaymentOrder{}, ErrPaymentOrderClientInvalid
+	}
 	body := struct {
 		ServiceID         string `json:"service_id"`
 		ConfigVersion     int    `json:"config_version"`
+		QuoteID           string `json:"quote_id,omitempty"`
 		PaymentIdentifier string `json:"payment_identifier"`
 		PaymentSignature  string `json:"payment_signature"`
 		Request           struct {
@@ -136,7 +143,7 @@ func (c *HTTPPaymentOrderClient) Prepare(ctx context.Context, input PreparePayme
 			RequestHashVersion string `json:"request_hash_version"`
 		} `json:"request"`
 		AgentAuth *AgentAuthMetadata `json:"agent_auth,omitempty"`
-	}{ServiceID: input.ServiceID, ConfigVersion: input.ConfigVersion, PaymentIdentifier: input.PaymentIdentifier, PaymentSignature: input.PaymentSignature, AgentAuth: input.AgentAuth}
+	}{ServiceID: input.ServiceID, ConfigVersion: input.ConfigVersion, QuoteID: strings.TrimSpace(input.QuoteID), PaymentIdentifier: input.PaymentIdentifier, PaymentSignature: input.PaymentSignature, AgentAuth: input.AgentAuth}
 	body.Request.Method = input.Request.Method
 	body.Request.ResourceURL = input.Request.ResourceURL
 	body.Request.RequestHash = input.Request.RequestHash
@@ -344,6 +351,16 @@ func mapOrderError(err error, prepare bool) error {
 		// 这些冲突不代表付款失败，而是另一个同订单请求尚在推进。SDK 的上层
 		// 必须查询/重试原订单，绝不能生成新的 PAYMENT-SIGNATURE。
 		return &SDKError{Code: CodeSettlementInProgress, Retryable: true, Cause: remote}
+	}
+	if prepare {
+		switch remote.Code {
+		case CodeQuoteExpired:
+			return &SDKError{Code: CodeQuoteExpired, Retryable: false, Cause: remote}
+		case CodeQuoteNotFound:
+			return &SDKError{Code: CodeQuoteNotFound, Retryable: false, Cause: remote}
+		case CodeQuoteBindingMismatch, "QUOTE_NONCE_MISMATCH", "QUOTE_CROSS_MOUNT_REJECTED":
+			return &SDKError{Code: CodeQuoteBindingMismatch, Retryable: false, Cause: remote}
+		}
 	}
 	if remote.Retryable {
 		return &SDKError{Code: CodeAgentPayUnavailable, Retryable: true, Cause: remote}

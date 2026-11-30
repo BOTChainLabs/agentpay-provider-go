@@ -138,7 +138,10 @@ func canonicalSemanticHeaders(header http.Header, configured []string) (map[stri
 		allowed = []string{"Accept", "Content-Type", "Accept-Language"}
 	}
 	forbidden := map[string]struct{}{
-		"authorization": {}, "cookie": {}, "payment-signature": {}, "x-request-id": {}, "x-trace-id": {},
+		"authorization": {}, "cookie": {}, "payment-signature": {}, "payment-required": {},
+		"x-request-id": {}, "x-trace-id": {},
+		// 报价引用头不进入业务摘要；绑定由签名侧 quoteId / 派生 nonce 承担。
+		strings.ToLower(QuoteIDHeader): {},
 	}
 	names := make([]string, 0, len(allowed))
 	seen := make(map[string]struct{}, len(allowed))
