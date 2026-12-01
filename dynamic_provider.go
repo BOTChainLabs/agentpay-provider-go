@@ -12,12 +12,10 @@ import (
 // DynamicProvider 走逐请求报价挑战：402 的金额与绑定字段来自权威报价，而不是
 // RuntimeConfig.Accepts[0].Amount。固定价路径继续使用 Provider / NewHTTPProvider。
 //
-// 注意（默认接法缺口）：challenge 仍先通过 Configs.LoadRuntimeConfig 取
-// service_id / config_version / resource URL。当前 AgentPay 公开 Runtime Config
-// 只支持 FIXED_PRICE+BODY；PER_REQUEST 会 404 RESOURCE_NOT_FOUND。因此
-// NewHTTPRuntimeConfigFetcher + HTTPQuoteClient 发不出首笔动态 402。
-// 联调前须注入能返回真实版本元数据的 RuntimeConfigLoader（Gateway 本地配置，
-// 或等 A 的 X402-05 动态 Runtime Config），不能只换 QuoteClient。
+// challenge 先 LoadRuntimeConfig 取 service_id / config_version / resource URL
+// （以及 PER_REQUEST 的 payment_profile），再 CreateQuote。AgentPay X402-05 起
+// 公开 Runtime Config 对 PER_REQUEST 返回空 accepts + payment_profile；
+// NewHTTPRuntimeConfigFetcher + HTTPQuoteClient 可直接发首笔动态 402。
 type DynamicProvider struct {
 	Configs RuntimeConfigLoader
 	Quotes  QuoteClient
@@ -25,6 +23,24 @@ type DynamicProvider struct {
 	Price   BusinessPricer
 	// Now 可选；用于挑战前过期校验。测试可注入，生产默认 time.Now。
 	Now func() time.Time
+}
+
+// NewHTTPDynamicProvider 组装公开 Runtime Config 缓存 + HTTP 报价客户端。
+// 调用方保留 Cache，以便服务暂停时 Invalidate；Price 必须由业务注入。
+func NewHTTPDynamicProvider(baseURL, serviceID, apiKey string, client HTTPClient, price BusinessPricer) (*DynamicProvider, *Cache, error) {
+	if price == nil {
+		return nil, nil, ErrRuntimeConfigInvalid
+	}
+	fetcher, err := NewHTTPRuntimeConfigFetcher(baseURL, serviceID, client)
+	if err != nil {
+		return nil, nil, err
+	}
+	quotes, err := NewHTTPQuoteClient(baseURL, apiKey, client)
+	if err != nil {
+		return nil, nil, err
+	}
+	cache := NewCache(fetcher)
+	return &DynamicProvider{Configs: cache, Quotes: quotes, Binder: RequestBinder{}, Price: price}, cache, nil
 }
 
 // Middleware 未签名时：Bind → 业务定价 → CreateQuote → 402；已签名时解析重试并交给下游 Settle。
@@ -67,6 +83,14 @@ func (p DynamicProvider) challenge(request *http.Request) (types.PaymentRequired
 		strings.TrimSpace(config.PaymentRequired.Resource.URL) == "" {
 		return types.PaymentRequired{}, ErrRuntimeConfigInvalid
 	}
+	// 生产动态服务必须是 PER_REQUEST；单测仍可用带 accepts 的固定价文档当模板。
+	if config.PricingMode != "" && !isPerRequestRuntimeConfig(config) {
+		return types.PaymentRequired{}, ErrRuntimeConfigInvalid
+	}
+	template, err := paymentRequiredTemplateForQuote(config)
+	if err != nil {
+		return types.PaymentRequired{}, err
+	}
 	resourceURL := strings.TrimSpace(config.PaymentRequired.Resource.URL)
 	binding, err := p.Binder.Bind(request, config.ServiceID, config.ConfigVersion, resourceURL)
 	if err != nil {
@@ -87,7 +111,7 @@ func (p DynamicProvider) challenge(request *http.Request) (types.PaymentRequired
 		RequestHash:        binding.RequestHash,
 		RequestHashVersion: binding.RequestHashVersion,
 		AmountAtomic:       amount,
-		PaymentTemplate:    config.PaymentRequired,
+		PaymentTemplate:    template,
 	}
 	quote, err := p.Quotes.CreateQuote(request.Context(), input)
 	if err != nil {

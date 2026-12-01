@@ -110,6 +110,49 @@ func TestHTTPRuntimeConfigFetcherClassifiesB13Responses(t *testing.T) {
 	}
 }
 
+func TestHTTPRuntimeConfigFetcherReadsPerRequestDocument(t *testing.T) {
+	document := map[string]any{
+		"x402Version": 2, "service_id": "svc_1", "config_version": 3,
+		"etag": `"per-request-1"`, "resource": map[string]any{"url": "https://provider.example/research"},
+		"accepts": []any{}, "http_method": "POST", "settlement_timing": "SETTLE_BEFORE_RELEASE",
+		"effective_at": time.Now().UTC().Format(time.RFC3339), "ttl_seconds": 30, "max_stale_seconds": 120,
+		"pricing_mode": "PER_REQUEST", "fulfillment_mode": "DIGEST",
+		"payment_profile": map[string]any{
+			"scheme": "exact", "network": "eip155:968",
+			"asset_address":    "0x75edC9335175Fc0552D51D48439F229c10420fe3",
+			"receiver_address": "0x71d066Eb5C9402BB8bA8ED406D5D51edd320F862",
+			"transfer_method":  "permit2", "payment_flow": "upfront",
+		},
+	}
+	body, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := httpClientFunc(func(request *http.Request) (*http.Response, error) {
+		header := make(http.Header)
+		header.Set("ETag", `"per-request-1"`)
+		return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+	})
+	fetcher, err := NewHTTPRuntimeConfigFetcher("https://agentpay.example.com", "svc_1", client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := fetcher.Fetch(context.Background(), "")
+	if err != nil || result.NotModified || result.Config.PricingMode != PricingModePerRequest ||
+		result.Config.FulfillmentMode != FulfillmentModeDigest || result.Config.PaymentProfile == nil ||
+		len(result.Config.PaymentRequired.Accepts) != 0 || result.Config.ConfigVersion != 3 {
+		t.Fatalf("result=%+v err=%v", result.Config, err)
+	}
+	cache := NewCache(fetcher)
+	if _, err := cache.Load(context.Background()); !errors.Is(err, ErrRuntimeConfigInvalid) {
+		t.Fatalf("fixed Provider Load must reject per-request config, got %v", err)
+	}
+	loaded, err := cache.LoadRuntimeConfig(context.Background())
+	if err != nil || loaded.PricingMode != PricingModePerRequest || loaded.PaymentProfile == nil {
+		t.Fatalf("LoadRuntimeConfig=%+v err=%v", loaded, err)
+	}
+}
+
 func TestNewHTTPRuntimeConfigFetcherRejectsUnsafeTarget(t *testing.T) {
 	for _, input := range []struct{ baseURL, serviceID string }{
 		{"", "svc_1"},

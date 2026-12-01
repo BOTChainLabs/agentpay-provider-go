@@ -4,14 +4,36 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/x402-foundation/x402/go/v2/types"
 )
 
+const (
+	PricingModeFixedPrice = "FIXED_PRICE"
+	PricingModePerRequest = "PER_REQUEST"
+	FulfillmentModeBody   = "BODY"
+	FulfillmentModeDigest = "DIGEST"
+)
+
+// PaymentProfile 是逐请求服务的支付轨元数据（金额仍由权威报价提供）。
+type PaymentProfile struct {
+	Scheme          string
+	Network         string
+	AssetAddress    string
+	ReceiverAddress string
+	TransferMethod  string
+	PaymentFlow     string
+}
+
 // RuntimeConfig 是生成 402 所需的最小审核配置。B1.3 的 HTTP 响应可适配为该
 // 类型，使公共 SDK 不耦合 AgentPay 的内部数据库模型。
+//
+// FIXED_PRICE：PaymentRequired.Accepts 恰好一项，可直接挑战。
+// PER_REQUEST：Accepts 为空，带 PricingMode/PaymentProfile；DynamicProvider 用
+// service_id/config_version/resource 创建报价后再发 402。
 type RuntimeConfig struct {
 	// ServiceID 与 ConfigVersion 是生成这份 402 的权威服务快照标识。B5.2
 	// 必须把它们原样带入 Prepare，不能根据付款载荷猜测价格或配置版本。
@@ -21,6 +43,9 @@ type RuntimeConfig struct {
 	ETag            string
 	TTL             time.Duration
 	MaxStale        time.Duration
+	PricingMode     string
+	FulfillmentMode string
+	PaymentProfile  *PaymentProfile
 }
 
 // RuntimeConfigResult 是条件刷新结果。NotModified 表示远端接受 ETag，当前
@@ -89,6 +114,10 @@ func (c *Cache) Load(ctx context.Context) (types.PaymentRequired, error) {
 	config, err := c.LoadRuntimeConfig(ctx)
 	if err != nil {
 		return types.PaymentRequired{}, err
+	}
+	// 固定价 Provider 只能消费带 accepts 的挑战文档；逐请求服务走 DynamicProvider。
+	if isPerRequestRuntimeConfig(config) || len(config.PaymentRequired.Accepts) != 1 {
+		return types.PaymentRequired{}, ErrRuntimeConfigInvalid
 	}
 	return clonePaymentRequired(config.PaymentRequired), nil
 }
@@ -163,8 +192,34 @@ func validateRuntimeConfig(config RuntimeConfig) error {
 	if config.ETag == "" || config.TTL < time.Second || config.MaxStale < config.TTL || config.MaxStale > 5*time.Minute {
 		return ErrRuntimeConfigInvalid
 	}
-	if err := validatePaymentRequired(config.PaymentRequired); err != nil {
-		return err
+	if config.PaymentRequired.X402Version != 2 || config.PaymentRequired.Resource == nil ||
+		strings.TrimSpace(config.PaymentRequired.Resource.URL) == "" {
+		return ErrRuntimeConfigInvalid
+	}
+	if isPerRequestRuntimeConfig(config) {
+		return validatePerRequestRuntimeConfig(config)
+	}
+	return validatePaymentRequired(config.PaymentRequired)
+}
+
+func isPerRequestRuntimeConfig(config RuntimeConfig) bool {
+	return strings.TrimSpace(config.PricingMode) == PricingModePerRequest
+}
+
+func validatePerRequestRuntimeConfig(config RuntimeConfig) error {
+	if len(config.PaymentRequired.Accepts) != 0 {
+		return ErrRuntimeConfigInvalid
+	}
+	switch strings.TrimSpace(config.FulfillmentMode) {
+	case FulfillmentModeBody, FulfillmentModeDigest:
+	default:
+		return ErrRuntimeConfigInvalid
+	}
+	profile := config.PaymentProfile
+	if profile == nil || profile.Scheme != "exact" || strings.TrimSpace(profile.Network) == "" ||
+		strings.TrimSpace(profile.AssetAddress) == "" || strings.TrimSpace(profile.ReceiverAddress) == "" ||
+		profile.TransferMethod != "permit2" || profile.PaymentFlow != "upfront" {
+		return ErrRuntimeConfigInvalid
 	}
 	return nil
 }
@@ -181,10 +236,52 @@ func validatePaymentRequired(required types.PaymentRequired) error {
 	return nil
 }
 
+// paymentRequiredTemplateForQuote builds a MemoryQuoteClient-compatible template.
+// HTTPQuoteClient only needs Resource.URL; Memory stub needs one Accepts entry.
+func paymentRequiredTemplateForQuote(config RuntimeConfig) (types.PaymentRequired, error) {
+	if config.PaymentRequired.Resource == nil || strings.TrimSpace(config.PaymentRequired.Resource.URL) == "" {
+		return types.PaymentRequired{}, ErrRuntimeConfigInvalid
+	}
+	if len(config.PaymentRequired.Accepts) == 1 {
+		if err := validatePaymentRequired(config.PaymentRequired); err != nil {
+			return types.PaymentRequired{}, err
+		}
+		return clonePaymentRequired(config.PaymentRequired), nil
+	}
+	if !isPerRequestRuntimeConfig(config) {
+		return types.PaymentRequired{}, ErrRuntimeConfigInvalid
+	}
+	if err := validatePerRequestRuntimeConfig(config); err != nil {
+		return types.PaymentRequired{}, err
+	}
+	profile := config.PaymentProfile
+	return types.PaymentRequired{
+		X402Version: 2,
+		Resource:    clonePaymentRequired(config.PaymentRequired).Resource,
+		Accepts: []types.PaymentRequirements{{
+			Scheme:  profile.Scheme,
+			Network: profile.Network,
+			Asset:   strings.ToLower(profile.AssetAddress),
+			// Amount is overwritten by CreateQuote; placeholder keeps local stub validators happy.
+			Amount: "1",
+			PayTo:  strings.ToLower(profile.ReceiverAddress),
+			Extra: map[string]interface{}{
+				"assetTransferMethod": profile.TransferMethod,
+				"paymentFlow":         profile.PaymentFlow,
+			},
+		}},
+		Extensions: clonePaymentRequired(config.PaymentRequired).Extensions,
+	}, nil
+}
+
 // 深拷贝避免调用方经由 map 或 slice 修改缓存中的挑战内容，进而悄然篡改未来的
 // 402 响应。
 func cloneRuntimeConfig(config RuntimeConfig) RuntimeConfig {
 	config.PaymentRequired = clonePaymentRequired(config.PaymentRequired)
+	if config.PaymentProfile != nil {
+		profile := *config.PaymentProfile
+		config.PaymentProfile = &profile
+	}
 	return config
 }
 

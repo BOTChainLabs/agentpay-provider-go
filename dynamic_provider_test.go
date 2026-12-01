@@ -136,6 +136,70 @@ func TestDynamicProviderRejectsMismatchedOrExpiredQuoteBeforeChallenge(t *testin
 	})
 }
 
+func TestDynamicProviderFirstChallengeFromPerRequestRuntimeConfig(t *testing.T) {
+	document := map[string]any{
+		"x402Version": 2, "service_id": "svc_1", "config_version": 7,
+		"etag": `"per-request-dyn"`, "resource": map[string]any{"url": "https://provider.example/research"},
+		"accepts": []any{}, "http_method": "POST", "settlement_timing": "SETTLE_BEFORE_RELEASE",
+		"effective_at": time.Now().UTC().Format(time.RFC3339), "ttl_seconds": 30, "max_stale_seconds": 120,
+		"pricing_mode": "PER_REQUEST", "fulfillment_mode": "BODY",
+		"payment_profile": map[string]any{
+			"scheme": "exact", "network": "eip155:968",
+			"asset_address":    "0x75edC9335175Fc0552D51D48439F229c10420fe3",
+			"receiver_address": "0x71d066Eb5C9402BB8bA8ED406D5D51edd320F862",
+			"transfer_method":  "permit2", "payment_flow": "upfront",
+		},
+	}
+	body, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := httpClientFunc(func(request *http.Request) (*http.Response, error) {
+		header := make(http.Header)
+		header.Set("ETag", `"per-request-dyn"`)
+		return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+	})
+	fetcher, err := NewHTTPRuntimeConfigFetcher("https://agentpay.example.com", "svc_1", client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := DynamicProvider{
+		Configs: NewCache(fetcher),
+		Quotes:  NewMemoryQuoteClient(),
+		Binder:  RequestBinder{},
+		Price: func(context.Context, *http.Request, RequestBinding) (string, error) {
+			return "250000", nil
+		},
+	}
+	recorder := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "https://provider.example/research", strings.NewReader(`{"budget":"high"}`))
+	req.Header.Set("Content-Type", "application/json")
+	provider.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Fatal("next must not run on unpaid challenge")
+	})).ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusPaymentRequired {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	raw, err := base64.StdEncoding.DecodeString(recorder.Header().Get(PaymentRequiredHeader))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var required types.PaymentRequired
+	if err := json.Unmarshal(raw, &required); err != nil {
+		t.Fatal(err)
+	}
+	if required.Accepts[0].Amount != "250000" {
+		t.Fatalf("amount=%q", required.Accepts[0].Amount)
+	}
+	if required.Accepts[0].Extra[QuoteIDExtraKey] == nil || required.Accepts[0].Extra[Permit2NonceExtraKey] == nil {
+		t.Fatalf("missing quote binding: %+v", required.Accepts[0].Extra)
+	}
+	if !strings.EqualFold(required.Accepts[0].Asset, "0x75edC9335175Fc0552D51D48439F229c10420fe3") ||
+		!strings.EqualFold(required.Accepts[0].PayTo, "0x71d066Eb5C9402BB8bA8ED406D5D51edd320F862") {
+		t.Fatalf("profile terms missing: %+v", required.Accepts[0])
+	}
+}
+
 func TestDynamicProviderPassesParsedRetry(t *testing.T) {
 	provider := DynamicProvider{
 		Configs: runtimeConfigLoaderFunc(func(context.Context) (RuntimeConfig, error) {
