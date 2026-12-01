@@ -27,9 +27,7 @@ const (
 type BusinessPricer func(ctx context.Context, request *http.Request, binding RequestBinding) (amountAtomic string, err error)
 
 // QuoteClient 将业务金额兑换为 AgentPay 权威报价条款。
-//
-// TODO(dev-B, wait-X402-03): replace MemoryQuoteClient / fake with real POST /v1/.../quotes
-// （当前用内存 stub：返回冻结 quote_id + PaymentRequired；切真时改 HTTP 实现并删掉生产默认 stub）。
+// 生产使用 HTTPQuoteClient（POST/GET /v1/payment-quotes）；MemoryQuoteClient 仅单测 / 本地 demo。
 type QuoteClient interface {
 	CreateQuote(context.Context, CreateQuoteInput) (AuthoritativeQuote, error)
 	GetQuote(context.Context, string) (AuthoritativeQuote, error)
@@ -44,7 +42,8 @@ type CreateQuoteInput struct {
 	RequestHash        string
 	RequestHashVersion string
 	AmountAtomic       string
-	// PaymentTemplate 提供链 / 资产 / 收款人 / 资源描述等骨架；金额与 quote 绑定字段由客户端覆盖。
+	// PaymentTemplate 仅 MemoryQuoteClient 需要（本地拼 PaymentRequired）。
+	// HTTPQuoteClient 忽略该字段：服务端按服务版本生成冻结条款；若传入则只校验 Resource.URL 与 ResourceURL 一致。
 	PaymentTemplate types.PaymentRequired
 }
 
@@ -60,9 +59,7 @@ type AuthoritativeQuote struct {
 	PaymentRequired types.PaymentRequired
 }
 
-// MemoryQuoteClient 是 X402-03 落地前的进程内 stub，仅用于单测与本地 demo。
-//
-// TODO(dev-B, wait-X402-03): replace QuoteClient stub with real POST /v1/.../quotes
+// MemoryQuoteClient 是进程内 stub，仅用于单测与本地 demo；生产请用 NewHTTPQuoteClient。
 type MemoryQuoteClient struct {
 	mu     sync.Mutex
 	quotes map[string]AuthoritativeQuote

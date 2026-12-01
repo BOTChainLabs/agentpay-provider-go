@@ -43,13 +43,40 @@ type FrozenSettlement struct {
 }
 
 // FrozenSettlementSource 在报价不可读时，按报价引用 / 支付身份取回冻结条款。
-//
-// TODO(dev-B, wait-X402-04): replace test fake with AgentPay order/quote snapshot recovery API.
-// 当前服务端 Prepare 先按入参 config_version LoadActiveServiceVersion，再按 payment_identifier 找单；
-// 若客户端用换版后的 Runtime Config 重算 request_hash，会与原订单不一致。跨进程「报价丢失 + 换版」
-// 恢复必须由此接口（或服务端先按身份加载订单快照）提供 vN 冻结版本，不能回退到当前 Runtime Config。
+// 生产默认：OrderFrozenSettlementSource（GET /v1/payment-orders:lookup）。
+// Quotes 应指向 HTTPQuoteClient；GetQuote 优先，失败后再走本接口。
+// 报价与订单快照均不可读时必须失败关闭，禁止回退当前 Runtime Config。
 type FrozenSettlementSource interface {
 	LookupFrozenSettlement(ctx context.Context, quoteID, paymentIdentifier string) (FrozenSettlement, error)
+}
+
+// QuoteFrozenSettlementSource 用 QuoteClient.GetQuote 恢复冻结 Bind 版本源。
+// 仅覆盖「本地缓存丢失、远端报价仍可读」；生产完整恢复请用 OrderFrozenSettlementSource。
+type QuoteFrozenSettlementSource struct {
+	Quotes QuoteClient
+}
+
+func (s QuoteFrozenSettlementSource) LookupFrozenSettlement(ctx context.Context, quoteID, _ string) (FrozenSettlement, error) {
+	if s.Quotes == nil {
+		return FrozenSettlement{}, ErrFrozenSettlementNotFound
+	}
+	quote, err := s.Quotes.GetQuote(ctx, quoteID)
+	if err != nil {
+		if errors.Is(err, ErrQuoteNotFound) {
+			return FrozenSettlement{}, ErrFrozenSettlementNotFound
+		}
+		return FrozenSettlement{}, err
+	}
+	frozen := FrozenSettlement{
+		ServiceID:     quote.ServiceID,
+		ConfigVersion: quote.ConfigVersion,
+		ResourceURL:   quote.ResourceURL,
+		RequestHash:   quote.RequestHash,
+	}
+	if err := validateFrozenSettlement(frozen); err != nil {
+		return FrozenSettlement{}, err
+	}
+	return frozen, nil
 }
 
 // PaymentOrchestrator 只完成 B5.2 中可独立交付的 Prepare → Settle 编排。
@@ -59,9 +86,10 @@ type PaymentOrchestrator struct {
 	Configs RuntimeConfigLoader
 	Orders  PaymentOrderClient
 	// Quotes 可选。动态报价 Settle 时作为 service_id / config_version / 资源 URL 的冻结来源；
-	// 固定价路径可为 nil。
+	// 固定价路径可为 nil。生产应注入 HTTPQuoteClient。
 	Quotes QuoteClient
-	// FrozenSettlements 可选。报价不可读时用于取回已建单冻结版本（等 X402-04）。
+	// FrozenSettlements 可选。Quotes.GetQuote 不可读时的冻结版本回退。
+	// 生产应注入 OrderFrozenSettlementSource（订单冻结读）；QuoteFrozenSettlementSource 仅单测/半路径。
 	FrozenSettlements FrozenSettlementSource
 	RequestBinder     RequestBinder
 	PaymentIdentifier PaymentIdentifierResolver
@@ -204,9 +232,8 @@ func (o PaymentOrchestrator) resolveSettlementVersion(ctx context.Context, quote
 		return settlementVersion{}, err
 	}
 
-	// 报价不可读：只能用已建单冻结快照恢复。禁止回退当前 Runtime Config，否则换版后
-	// 会用 vN+1 重算 request_hash 进入 Prepare。
-	// TODO(dev-B, wait-X402-04): wire FrozenSettlementSource to AgentPay order/quote snapshot API.
+	// 报价不可读：只能用冻结快照恢复（QuoteFrozenSettlementSource / 自定义订单快照源）。
+	// 禁止回退当前 Runtime Config，否则换版后会用 vN+1 重算 request_hash 进入 Prepare。
 	if o.FrozenSettlements == nil {
 		return settlementVersion{}, ErrFrozenSettlementNotFound
 	}

@@ -80,7 +80,7 @@ func writeError(writer http.ResponseWriter, sdkErr *SDKError) {
 		case CodeServiceInactive:
 			status = http.StatusNotFound
 		case CodeRuntimeConfigInvalid, CodePaymentSignatureInvalid, CodePaymentProfileUnsupported, CodeAgentAuthMetadataInvalid,
-			CodeQuoteExpired, CodeQuoteNotFound, CodeQuoteBindingMismatch, CodeQuoteClientInvalid, CodeFrozenSettlementNotFound:
+			CodeQuoteExpired, CodeQuoteNotFound, CodeQuoteAlreadyConsumed, CodeQuoteBindingMismatch, CodeQuoteClientInvalid, CodeFrozenSettlementNotFound:
 			status = http.StatusBadRequest
 		}
 	}
@@ -115,6 +115,8 @@ func errorMessage(code Code) string {
 		return "payment quote has expired"
 	case CodeQuoteNotFound:
 		return "payment quote was not found"
+	case CodeQuoteAlreadyConsumed:
+		return "payment quote is already bound to another payment attempt"
 	case CodeQuoteBindingMismatch:
 		return "payment quote does not match this request"
 	case CodeQuoteClientInvalid:

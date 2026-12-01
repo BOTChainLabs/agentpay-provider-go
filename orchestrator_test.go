@@ -324,7 +324,6 @@ func TestPaymentOrchestratorRecoversWithFrozenSettlementAfterQuoteLostAndVersion
 		}),
 		Orders: orders,
 		Quotes: quotes,
-		// TODO(dev-B, wait-X402-04): replace this fake with AgentPay frozen order/quote snapshot API.
 		FrozenSettlements: frozenSettlementFunc(func(_ context.Context, quoteID, paymentIdentifier string) (FrozenSettlement, error) {
 			frozenCalls++
 			if quoteID != quote.QuoteID || paymentIdentifier != paymentID {
@@ -358,6 +357,64 @@ func TestPaymentOrchestratorRecoversWithFrozenSettlementAfterQuoteLostAndVersion
 	if orders.prepareInput.ConfigVersion != 7 || orders.prepareInput.Request.ResourceURL != "https://provider.example/research" ||
 		orders.prepareInput.Request.RequestHash != binding.RequestHash || orders.prepareInput.QuoteID != quote.QuoteID {
 		t.Fatalf("recovery after version bump must reuse frozen v7 binding: %+v", orders.prepareInput)
+	}
+}
+
+func TestPaymentOrchestratorRecoversViaQuoteFrozenSettlementSource(t *testing.T) {
+	local := NewMemoryQuoteClient()
+	remote := NewMemoryQuoteClient()
+	template := orchestrationConfig().PaymentRequired
+	previewReq := httptest.NewRequest(http.MethodPost, "https://provider.example/research", strings.NewReader(`{"depth":2}`))
+	previewReq.Header.Set("Content-Type", "application/json")
+	binding, err := (RequestBinder{}).Bind(previewReq, "svc_1", 7, "https://provider.example/research")
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := CreateQuoteInput{
+		ServiceID: "svc_1", ConfigVersion: 7, Method: http.MethodPost,
+		ResourceURL: template.Resource.URL, RequestHash: binding.RequestHash,
+		RequestHashVersion: requestHashVersionV1, AmountAtomic: "250000", PaymentTemplate: template,
+	}
+	quote, err := local.CreateQuote(context.Background(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 模拟跨进程：本地缓存丢失，远程 AgentPay（HTTP GetQuote）仍保留同 ID 冻结报价。
+	remote.mu.Lock()
+	remote.quotes[quote.QuoteID] = cloneAuthoritativeQuote(quote)
+	remote.mu.Unlock()
+
+	orders := &fakePaymentOrderClient{
+		prepared: PreparedPaymentOrder{PaymentOrderID: "ord_pending", ServiceID: "svc_1", ConfigVersion: 7, PaymentStatus: "SETTLING"},
+	}
+	orchestrator := PaymentOrchestrator{
+		Configs: runtimeConfigLoaderFunc(func(context.Context) (RuntimeConfig, error) {
+			stale := orchestrationConfig()
+			stale.ConfigVersion = 99
+			return stale, nil
+		}),
+		Orders:            orders,
+		Quotes:            local,
+		FrozenSettlements: QuoteFrozenSettlementSource{Quotes: remote},
+	}
+	retry := quotedPaymentRetry(quote.QuoteID, "250000")
+	firstReq := httptest.NewRequest(http.MethodPost, "https://provider.example/research", strings.NewReader(`{"depth":2}`))
+	firstReq.Header.Set("Content-Type", "application/json")
+	firstReq.Header.Set(QuoteIDHeader, quote.QuoteID)
+	if _, err := orchestrator.Settle(context.Background(), firstReq, retry); err != nil {
+		t.Fatal(err)
+	}
+
+	local.Forget(quote.QuoteID)
+	secondReq := httptest.NewRequest(http.MethodPost, "https://provider.example/research", strings.NewReader(`{"depth":2}`))
+	secondReq.Header.Set("Content-Type", "application/json")
+	secondReq.Header.Set(QuoteIDHeader, quote.QuoteID)
+	second, err := orchestrator.Settle(context.Background(), secondReq, retry)
+	if err != nil || second.State != SettlementPending || orders.prepareCalls != 2 {
+		t.Fatalf("result=%+v prepare=%d err=%v", second, orders.prepareCalls, err)
+	}
+	if orders.prepareInput.ConfigVersion != 7 || orders.prepareInput.Request.RequestHash != binding.RequestHash {
+		t.Fatalf("QuoteFrozenSettlementSource must restore frozen v7: %+v", orders.prepareInput)
 	}
 }
 

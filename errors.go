@@ -23,6 +23,7 @@ const (
 	CodeFulfillmentCompletionWait Code = "FULFILLMENT_COMPLETION_PENDING"
 	CodeQuoteExpired              Code = "QUOTE_EXPIRED"
 	CodeQuoteNotFound             Code = "QUOTE_NOT_FOUND"
+	CodeQuoteAlreadyConsumed      Code = "QUOTE_ALREADY_CONSUMED"
 	CodeQuoteBindingMismatch      Code = "QUOTE_BINDING_MISMATCH"
 	CodeQuoteClientInvalid        Code = "QUOTE_CLIENT_INVALID"
 	CodeFrozenSettlementNotFound  Code = "FROZEN_SETTLEMENT_NOT_FOUND"
@@ -64,6 +65,8 @@ var (
 	ErrQuoteExpired = errors.New("报价已过期")
 	// ErrQuoteNotFound 表示报价引用无法解析。
 	ErrQuoteNotFound = errors.New("报价不存在")
+	// ErrQuoteAlreadyConsumed 表示报价已绑定另一支付尝试。
+	ErrQuoteAlreadyConsumed = errors.New("报价已被消费")
 	// ErrQuoteBindingMismatch 表示报价与请求摘要 / 金额 / 资源绑定不一致。
 	ErrQuoteBindingMismatch = errors.New("报价绑定不匹配")
 	// ErrQuoteClientInvalid 表示报价客户端入参或 stub 响应不可信。
@@ -116,6 +119,8 @@ func classifyError(err error) *SDKError {
 		return &SDKError{Code: CodeQuoteExpired, Retryable: false, Cause: err}
 	case errors.Is(err, ErrQuoteNotFound):
 		return &SDKError{Code: CodeQuoteNotFound, Retryable: false, Cause: err}
+	case errors.Is(err, ErrQuoteAlreadyConsumed):
+		return &SDKError{Code: CodeQuoteAlreadyConsumed, Retryable: false, Cause: err}
 	case errors.Is(err, ErrQuoteBindingMismatch):
 		return &SDKError{Code: CodeQuoteBindingMismatch, Retryable: false, Cause: err}
 	case errors.Is(err, ErrQuoteClientInvalid):

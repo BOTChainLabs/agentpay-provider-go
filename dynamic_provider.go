@@ -11,6 +11,13 @@ import (
 
 // DynamicProvider 走逐请求报价挑战：402 的金额与绑定字段来自权威报价，而不是
 // RuntimeConfig.Accepts[0].Amount。固定价路径继续使用 Provider / NewHTTPProvider。
+//
+// 注意（默认接法缺口）：challenge 仍先通过 Configs.LoadRuntimeConfig 取
+// service_id / config_version / resource URL。当前 AgentPay 公开 Runtime Config
+// 只支持 FIXED_PRICE+BODY；PER_REQUEST 会 404 RESOURCE_NOT_FOUND。因此
+// NewHTTPRuntimeConfigFetcher + HTTPQuoteClient 发不出首笔动态 402。
+// 联调前须注入能返回真实版本元数据的 RuntimeConfigLoader（Gateway 本地配置，
+// 或等 A 的 X402-05 动态 Runtime Config），不能只换 QuoteClient。
 type DynamicProvider struct {
 	Configs RuntimeConfigLoader
 	Quotes  QuoteClient

@@ -36,8 +36,7 @@ type ConfirmedSettlementReader interface {
 type PreparePaymentOrderInput struct {
 	ServiceID     string
 	ConfigVersion int
-	// QuoteID 是动态报价引用；固定价路径留空。
-	// TODO(dev-B, wait-X402-04): assert Prepare consumes frozen order snapshot from A
+	// QuoteID 是动态报价引用；固定价路径留空。服务端 Prepare 会消费报价并写入订单快照。
 	QuoteID           string
 	PaymentIdentifier string
 	PaymentSignature  string
@@ -358,6 +357,8 @@ func mapOrderError(err error, prepare bool) error {
 			return &SDKError{Code: CodeQuoteExpired, Retryable: false, Cause: remote}
 		case CodeQuoteNotFound:
 			return &SDKError{Code: CodeQuoteNotFound, Retryable: false, Cause: remote}
+		case CodeQuoteAlreadyConsumed:
+			return &SDKError{Code: CodeQuoteAlreadyConsumed, Retryable: false, Cause: remote}
 		case CodeQuoteBindingMismatch, "QUOTE_NONCE_MISMATCH", "QUOTE_CROSS_MOUNT_REJECTED":
 			return &SDKError{Code: CodeQuoteBindingMismatch, Retryable: false, Cause: remote}
 		}
