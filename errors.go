@@ -6,27 +6,31 @@ import "errors"
 type Code string
 
 const (
-	CodeConfigUnavailable         Code = "RUNTIME_CONFIG_UNAVAILABLE"
-	CodeServiceInactive           Code = "PAYMENT_SERVICE_INACTIVE"
-	CodeRuntimeConfigInvalid      Code = "RUNTIME_CONFIG_INVALID"
-	CodePaymentSignatureInvalid   Code = "INVALID_PAYMENT_SIGNATURE"
-	CodeAgentAuthMetadataInvalid  Code = "INVALID_AGENT_AUTH_METADATA"
-	CodePaymentProfileUnsupported Code = "UNSUPPORTED_PAYMENT_PROFILE"
-	CodePaymentPreparationFailed  Code = "PAYMENT_PREPARATION_FAILED"
-	CodeSettlementRejected        Code = "PAYMENT_SETTLEMENT_REJECTED"
-	CodeSettlementInProgress      Code = "PAYMENT_SETTLEMENT_IN_PROGRESS"
-	CodeAgentPayUnavailable       Code = "AGENTPAY_UNAVAILABLE"
-	CodeFulfillmentInProgress     Code = "FULFILLMENT_IN_PROGRESS"
-	CodeFulfillmentRejected       Code = "FULFILLMENT_REJECTED"
-	CodeFulfillmentResultMissing  Code = "FULFILLMENT_RESULT_MISSING"
-	CodeFulfillmentResultInvalid  Code = "FULFILLMENT_RESULT_INVALID"
-	CodeFulfillmentCompletionWait Code = "FULFILLMENT_COMPLETION_PENDING"
-	CodeQuoteExpired              Code = "QUOTE_EXPIRED"
-	CodeQuoteNotFound             Code = "QUOTE_NOT_FOUND"
-	CodeQuoteAlreadyConsumed      Code = "QUOTE_ALREADY_CONSUMED"
-	CodeQuoteBindingMismatch      Code = "QUOTE_BINDING_MISMATCH"
-	CodeQuoteClientInvalid        Code = "QUOTE_CLIENT_INVALID"
-	CodeFrozenSettlementNotFound  Code = "FROZEN_SETTLEMENT_NOT_FOUND"
+	CodeConfigUnavailable            Code = "RUNTIME_CONFIG_UNAVAILABLE"
+	CodeServiceInactive              Code = "PAYMENT_SERVICE_INACTIVE"
+	CodeRuntimeConfigInvalid         Code = "RUNTIME_CONFIG_INVALID"
+	CodePaymentSignatureInvalid      Code = "INVALID_PAYMENT_SIGNATURE"
+	CodeAgentAuthMetadataInvalid     Code = "INVALID_AGENT_AUTH_METADATA"
+	CodePaymentProfileUnsupported    Code = "UNSUPPORTED_PAYMENT_PROFILE"
+	CodePaymentPreparationFailed     Code = "PAYMENT_PREPARATION_FAILED"
+	CodeSettlementRejected           Code = "PAYMENT_SETTLEMENT_REJECTED"
+	CodeSettlementInProgress         Code = "PAYMENT_SETTLEMENT_IN_PROGRESS"
+	CodeAgentPayUnavailable          Code = "AGENTPAY_UNAVAILABLE"
+	CodeFulfillmentInProgress        Code = "FULFILLMENT_IN_PROGRESS"
+	CodeFulfillmentRejected          Code = "FULFILLMENT_REJECTED"
+	CodeFulfillmentResultMissing     Code = "FULFILLMENT_RESULT_MISSING"
+	CodeFulfillmentResultInvalid     Code = "FULFILLMENT_RESULT_INVALID"
+	CodeFulfillmentCompletionWait    Code = "FULFILLMENT_COMPLETION_PENDING"
+	CodeFulfillmentModeMismatch      Code = "FULFILLMENT_MODE_MISMATCH"
+	CodeFulfillmentResultConflict    Code = "FULFILLMENT_RESULT_CONFLICT"
+	CodeFulfillmentLeaseLost         Code = "FULFILLMENT_LEASE_LOST"
+	CodeFulfillmentStreamUnsupported Code = "FULFILLMENT_STREAM_UNSUPPORTED"
+	CodeQuoteExpired                 Code = "QUOTE_EXPIRED"
+	CodeQuoteNotFound                Code = "QUOTE_NOT_FOUND"
+	CodeQuoteAlreadyConsumed         Code = "QUOTE_ALREADY_CONSUMED"
+	CodeQuoteBindingMismatch         Code = "QUOTE_BINDING_MISMATCH"
+	CodeQuoteClientInvalid           Code = "QUOTE_CLIENT_INVALID"
+	CodeFrozenSettlementNotFound     Code = "FROZEN_SETTLEMENT_NOT_FOUND"
 )
 
 var (
@@ -61,6 +65,13 @@ var (
 	ErrFulfillmentResultInvalid   = errors.New("履约结果无效")
 	ErrFulfillmentResultConflict  = errors.New("履约结果与已保存结果冲突")
 	ErrFulfillmentExecutorInvalid = errors.New("履约执行器无效")
+	// ErrFulfillmentModeMismatch 表示订单或配置的履约模式缺失或与当前摘要履约入口不匹配。
+	ErrFulfillmentModeMismatch = errors.New("履约模式不匹配")
+	// ErrFulfillmentLeaseLost 表示履约租约已失效、被回收或超过最长执行时限。
+	ErrFulfillmentLeaseLost = errors.New("履约租约已失效")
+	// ErrFulfillmentStreamUnsupported 表示传入 FulfillSSE / ExecuteSSE 的 ResponseWriter
+	// 不支持 http.ResponseController.SetWriteDeadline，无法在不引入越界后台写协程的前提下实施流式写超时控制。
+	ErrFulfillmentStreamUnsupported = errors.New("SSE 响应写入器不支持写截止时间控制")
 	// ErrQuoteExpired 表示权威报价已过期且尚未建单；调用方可重新授权。
 	ErrQuoteExpired = errors.New("报价已过期")
 	// ErrQuoteNotFound 表示报价引用无法解析。
@@ -129,6 +140,12 @@ func classifyError(err error) *SDKError {
 		return &SDKError{Code: CodeFrozenSettlementNotFound, Retryable: false, Cause: err}
 	case errors.Is(err, ErrFrozenSettlementInvalid):
 		return &SDKError{Code: CodeQuoteBindingMismatch, Retryable: false, Cause: err}
+	case errors.Is(err, ErrFulfillmentModeMismatch):
+		return &SDKError{Code: CodeFulfillmentModeMismatch, Retryable: false, Cause: err}
+	case errors.Is(err, ErrFulfillmentLeaseLost):
+		return &SDKError{Code: CodeFulfillmentLeaseLost, Retryable: false, Cause: err}
+	case errors.Is(err, ErrFulfillmentStreamUnsupported):
+		return &SDKError{Code: CodeFulfillmentStreamUnsupported, Retryable: false, Cause: err}
 	default:
 		return &SDKError{Code: CodeConfigUnavailable, Retryable: true, Cause: err}
 	}
