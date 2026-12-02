@@ -31,6 +31,11 @@ const (
 	CodeQuoteBindingMismatch         Code = "QUOTE_BINDING_MISMATCH"
 	CodeQuoteClientInvalid           Code = "QUOTE_CLIENT_INVALID"
 	CodeFrozenSettlementNotFound     Code = "FROZEN_SETTLEMENT_NOT_FOUND"
+	CodePaymentNotConfirmed          Code = "PAYMENT_NOT_CONFIRMED"
+	CodePaymentIntegrityDisputed     Code = "PAYMENT_INTEGRITY_DISPUTED"
+	CodePaymentOrderNotFound         Code = "PAYMENT_ORDER_NOT_FOUND"
+	CodeReceiptAccessDenied          Code = "RECEIPT_ACCESS_DENIED"
+	CodeInsufficientScope            Code = "INSUFFICIENT_SCOPE"
 )
 
 var (
