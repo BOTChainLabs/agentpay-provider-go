@@ -120,7 +120,8 @@ func NewMux(h Handlers) *http.ServeMux {
 				http.Error(w, "missing payment retry", http.StatusInternalServerError)
 				return
 			}
-			outcome, err := h.DynamicSSEDigest.ExecuteSSE(r.Context(), w, r, retry, func(ctx context.Context, inv agentpayprovider.DigestFulfillmentInvocation, req *http.Request, stream *agentpayprovider.DigestStreamWriter) error {
+			tw := &trackedWriter{ResponseWriter: w}
+			outcome, err := h.DynamicSSEDigest.ExecuteSSE(r.Context(), tw, r, retry, func(ctx context.Context, inv agentpayprovider.DigestFulfillmentInvocation, req *http.Request, stream *agentpayprovider.DigestStreamWriter) error {
 				var body dynamicRequest
 				_ = json.NewDecoder(req.Body).Decode(&body)
 				chunks := body.Chunks
@@ -147,6 +148,10 @@ func NewMux(h Handlers) *http.ServeMux {
 				return nil
 			})
 			if err != nil {
+				if tw.started {
+					log.Printf("sse fulfillment aborted: %v", err)
+					return
+				}
 				writeFulfillmentError(w, err)
 				return
 			}
@@ -158,6 +163,23 @@ func NewMux(h Handlers) *http.ServeMux {
 
 	return mux
 }
+
+type trackedWriter struct {
+	http.ResponseWriter
+	started bool
+}
+
+func (w *trackedWriter) WriteHeader(code int) {
+	w.started = true
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *trackedWriter) Write(p []byte) (int, error) {
+	w.started = true
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *trackedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func makeUnitPricer(unitPriceAtomic int64) agentpayprovider.BusinessPricer {
 	if unitPriceAtomic <= 0 {
