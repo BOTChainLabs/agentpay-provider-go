@@ -11,7 +11,7 @@ For an AgentAuth protected payment retry, send both `X-AgentAuth-Payment-Executi
 ## Install
 
 ```bash
-go get github.com/BOTChainLabs/agentpay-provider-go@v0.1.0-rc.1
+go get github.com/BOTChainLabs/agentpay-provider-go@v0.1.2-rc.2
 ```
 
 ## Compatibility
