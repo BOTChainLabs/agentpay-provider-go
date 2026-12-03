@@ -1617,11 +1617,14 @@ func TestDigestFulfillmentSlowClientDoesNotStallSSEOrBypassLeaseExpiry(t *testin
 		handlerDone := make(chan FulfillmentOutcome, 1)
 		handlerErr := make(chan error, 1)
 		chunkPayload := "data: " + strings.Repeat("x", 64*1024) + "\n\n"
+		// 写入总量需接近 maxFulfillmentResultBytes（8MB）：127 × 64KB ≈ 7.9MB，且未超限。
+		// 若只写约 2MB，Linux CI 上 TCP 发送缓冲（tcp_wmem 上限约 4MB）可完整吸收，
+		// 写操作永远不会超时，DeliveryError 为 nil，测试失败；macOS 本地缓冲较小所以能通过。
 
 		providerTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			out, hErr := orch.FulfillSSE(r.Context(), w, r, payment, func(_ context.Context, _ DigestFulfillmentInvocation, _ *http.Request, stream *DigestStreamWriter) error {
 				execCount.Add(1)
-				for range 32 {
+				for range 127 {
 					if _, wErr := stream.Write([]byte(chunkPayload)); wErr != nil {
 						return wErr
 					}
