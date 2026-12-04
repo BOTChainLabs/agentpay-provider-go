@@ -79,7 +79,8 @@ func writeError(writer http.ResponseWriter, sdkErr *SDKError) {
 		switch sdkErr.Code {
 		case CodeServiceInactive:
 			status = http.StatusNotFound
-		case CodeRuntimeConfigInvalid, CodePaymentSignatureInvalid, CodePaymentProfileUnsupported, CodeAgentAuthMetadataInvalid:
+		case CodeRuntimeConfigInvalid, CodePaymentSignatureInvalid, CodePaymentProfileUnsupported, CodeAgentAuthMetadataInvalid,
+			CodeQuoteExpired, CodeQuoteNotFound, CodeQuoteAlreadyConsumed, CodeQuoteBindingMismatch, CodeQuoteClientInvalid, CodeFrozenSettlementNotFound:
 			status = http.StatusBadRequest
 		}
 	}
@@ -110,6 +111,18 @@ func errorMessage(code Code) string {
 		return "AgentAuth execution headers are incomplete or invalid"
 	case CodePaymentProfileUnsupported:
 		return "payment profile is unsupported"
+	case CodeQuoteExpired:
+		return "payment quote has expired"
+	case CodeQuoteNotFound:
+		return "payment quote was not found"
+	case CodeQuoteAlreadyConsumed:
+		return "payment quote is already bound to another payment attempt"
+	case CodeQuoteBindingMismatch:
+		return "payment quote does not match this request"
+	case CodeQuoteClientInvalid:
+		return "payment quote configuration is invalid"
+	case CodeFrozenSettlementNotFound:
+		return "frozen settlement snapshot is required to recover this payment"
 	default:
 		return "payment configuration is temporarily unavailable"
 	}

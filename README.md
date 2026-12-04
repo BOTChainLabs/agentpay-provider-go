@@ -11,7 +11,7 @@ For an AgentAuth protected payment retry, send both `X-AgentAuth-Payment-Executi
 ## Install
 
 ```bash
-go get github.com/BOTChainLabs/agentpay-provider-go@v0.1.0-rc.1
+go get github.com/BOTChainLabs/agentpay-provider-go@v0.1.2-rc.2
 ```
 
 ## Compatibility
@@ -29,6 +29,35 @@ Kernel, Session Key and other private profiles are deliberately not part of this
 ## Security
 
 Configure the Provider API key only in the Provider's server-side secret store. Do not send it to browsers, payer agents, or application responses. See [SECURITY.md](SECURITY.md) for reporting guidance.
+
+## Confirmed Payment Receipt (Reconciliation)
+
+For background reconciliation or refund accounting, use `HTTPPaymentOrderClient.LoadReceipt` (via `ReceiptReader`) with a project API key that has the `agentpay:order:read` scope. `LoadReceipt` calls `GET /v1/payment-orders/{id}/receipt` and returns confirmed, undisputed payment facts (`payer_address`, `receiver_address`, `amount`, `asset`, CAIP-2 `network`, `transaction`, `confirmed_block_number`, `paid_at`).
+
+```go
+orders, err := agentpayprovider.NewHTTPPaymentOrderClient(baseURL, readAPIKey, nil)
+if err != nil {
+    return err
+}
+receipt, err := orders.LoadReceipt(ctx, paymentOrderID)
+if err != nil {
+    var sdkErr *agentpayprovider.SDKError
+    if errors.As(err, &sdkErr) {
+        switch sdkErr.Code {
+        case agentpayprovider.CodePaymentNotConfirmed,
+            agentpayprovider.CodePaymentIntegrityDisputed,
+            agentpayprovider.CodePaymentOrderNotFound,
+            agentpayprovider.CodeInsufficientScope,
+            agentpayprovider.CodeReceiptAccessDenied:
+            // Do not treat as a confirmed payment fact.
+        }
+    }
+    return err
+}
+_ = receipt.Amount // atomic units on receipt.Network / receipt.Asset
+```
+
+Keep `LoadConfirmedSettlement` strictly for pre-fulfillment recovery of `PAYMENT-RESPONSE`; do not call `LoadReceipt` inside settlement orchestration.
 
 ## Development
 

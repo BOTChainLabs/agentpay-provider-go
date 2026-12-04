@@ -156,6 +156,10 @@ type FulfillmentOutcome struct {
 	Result             FulfillmentResult
 	Reused             bool
 	FulfillmentPending bool
+	// DeliveryError 记录客户端在 SSE 流式写出或回放期间断连时的底层写入错误；
+	// 当业务已完成本地回放持久化并成功向 AgentPay 提交摘要时，订单仍为 SUCCEEDED，
+	// 后续同订单重试可直接回放而不会二次执行业务。
+	DeliveryError error
 }
 
 // Execute 适合直接放在 B5.1 Middleware 的下游。请求正文在 Prepare 的摘要计算后

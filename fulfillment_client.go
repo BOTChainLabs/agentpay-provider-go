@@ -21,6 +21,15 @@ type FulfillmentClient interface {
 	FailFulfillment(context.Context, FailFulfillmentInput) (FailedFulfillment, error)
 }
 
+// DigestFulfillmentClient 是 X402-09 摘要履约与续租的窄客户端接口，与既有
+// FulfillmentClient 独立，确保第三方旧实现无需改动即可继续编译。
+type DigestFulfillmentClient interface {
+	StartFulfillment(context.Context, StartFulfillmentInput) (FulfillmentStartResult, error)
+	CompleteDigestFulfillment(context.Context, CompleteDigestFulfillmentInput) (CompletedDigestFulfillment, error)
+	RenewFulfillmentLease(context.Context, RenewFulfillmentLeaseInput) (RenewedFulfillmentLease, error)
+	FailFulfillment(context.Context, FailFulfillmentInput) (FailedFulfillment, error)
+}
+
 type StartFulfillmentInput struct {
 	PaymentOrderID string
 	RequestHash    string
@@ -40,6 +49,7 @@ type FulfillmentStartResult struct {
 	RequestHash       string
 	LeaseToken        string
 	LeaseExpiresAt    time.Time
+	LeaseVersion      int64
 	Reused            bool
 	ResultHash        string
 	ResultCacheKey    string
@@ -74,6 +84,37 @@ type CompletedFulfillment struct {
 	ResultHash     string    `json:"result_hash"`
 	ResultCacheKey string    `json:"result_cache_key"`
 	FinishedAt     time.Time `json:"finished_at"`
+}
+
+// CompleteDigestFulfillmentInput 仅包含摘要完成白名单字段（禁止 body_base64 / result_cache_key）。
+type CompleteDigestFulfillmentInput struct {
+	PaymentOrderID string
+	LeaseToken     string
+	ResultHash     string
+	IdempotencyKey string
+}
+
+type CompletedDigestFulfillment struct {
+	PaymentOrderID string    `json:"payment_order_id"`
+	Status         string    `json:"fulfillment_status"`
+	ResultHash     string    `json:"result_hash"`
+	FinishedAt     time.Time `json:"finished_at"`
+}
+
+type RenewFulfillmentLeaseInput struct {
+	PaymentOrderID string
+	LeaseToken     string
+	LeaseVersion   int64
+	IdempotencyKey string
+}
+
+type RenewedFulfillmentLease struct {
+	PaymentOrderID string
+	Status         string
+	AttemptCount   int
+	LeaseToken     string
+	LeaseExpiresAt time.Time
+	LeaseVersion   int64
 }
 
 type FailFulfillmentInput struct {
@@ -117,6 +158,7 @@ func (c *HTTPPaymentOrderClient) StartFulfillment(ctx context.Context, input Sta
 		Lease             *struct {
 			Token     string    `json:"token"`
 			ExpiresAt time.Time `json:"expires_at"`
+			Version   int64     `json:"version"`
 		} `json:"fulfillment_lease"`
 		ResultHash     string    `json:"result_hash"`
 		ResultCacheKey string    `json:"result_cache_key"`
@@ -134,8 +176,8 @@ func (c *HTTPPaymentOrderClient) StartFulfillment(ctx context.Context, input Sta
 		ResultHash: output.ResultHash, ResultCacheKey: output.ResultCacheKey, FinishedAt: output.FinishedAt}
 	switch {
 	case output.Status == "RUNNING" && output.Lease != nil && strings.TrimSpace(output.Lease.Token) != "" && !output.Lease.ExpiresAt.IsZero():
-		result.LeaseToken, result.LeaseExpiresAt = output.Lease.Token, output.Lease.ExpiresAt
-	case output.Status == "SUCCEEDED" && output.Lease == nil && validSHA256(output.ResultHash) && validResultCacheKey(output.ResultCacheKey):
+		result.LeaseToken, result.LeaseExpiresAt, result.LeaseVersion = output.Lease.Token, output.Lease.ExpiresAt, output.Lease.Version
+	case output.Status == "SUCCEEDED" && output.Lease == nil && validSHA256(output.ResultHash) && (output.ResultCacheKey == "" || validResultCacheKey(output.ResultCacheKey)):
 		result.Reused = true
 	default:
 		return FulfillmentStartResult{}, ErrPaymentOrderClientInvalid
@@ -197,6 +239,69 @@ func (c *HTTPPaymentOrderClient) CompleteFulfillment(ctx context.Context, input 
 	return output, nil
 }
 
+func (c *HTTPPaymentOrderClient) CompleteDigestFulfillment(ctx context.Context, input CompleteDigestFulfillmentInput) (CompletedDigestFulfillment, error) {
+	if c == nil || c.client == nil || c.settleBaseURL == "" || !validPaymentIdentifier(input.PaymentOrderID) ||
+		strings.TrimSpace(input.LeaseToken) == "" || !validSHA256(input.ResultHash) || !validIdempotencyKey(input.IdempotencyKey) {
+		return CompletedDigestFulfillment{}, ErrPaymentOrderClientInvalid
+	}
+	endpoint, err := fulfillmentEndpoint(c.settleBaseURL, input.PaymentOrderID, ":complete-digest-fulfillment")
+	if err != nil {
+		return CompletedDigestFulfillment{}, err
+	}
+	body := struct {
+		LeaseToken string `json:"fulfillment_lease_token"`
+		ResultHash string `json:"result_hash"`
+	}{LeaseToken: input.LeaseToken, ResultHash: input.ResultHash}
+	var output CompletedDigestFulfillment
+	if err := c.postFulfillment(ctx, endpoint, input.IdempotencyKey, body, &output); err != nil {
+		return CompletedDigestFulfillment{}, err
+	}
+	if output.PaymentOrderID != input.PaymentOrderID || output.Status != "SUCCEEDED" || output.ResultHash != input.ResultHash || output.FinishedAt.IsZero() {
+		return CompletedDigestFulfillment{}, ErrPaymentOrderClientInvalid
+	}
+	return output, nil
+}
+
+func (c *HTTPPaymentOrderClient) RenewFulfillmentLease(ctx context.Context, input RenewFulfillmentLeaseInput) (RenewedFulfillmentLease, error) {
+	if c == nil || c.client == nil || c.settleBaseURL == "" || !validPaymentIdentifier(input.PaymentOrderID) ||
+		strings.TrimSpace(input.LeaseToken) == "" || input.LeaseVersion < 1 || !validIdempotencyKey(input.IdempotencyKey) {
+		return RenewedFulfillmentLease{}, ErrPaymentOrderClientInvalid
+	}
+	endpoint, err := fulfillmentEndpoint(c.settleBaseURL, input.PaymentOrderID, ":renew-fulfillment")
+	if err != nil {
+		return RenewedFulfillmentLease{}, err
+	}
+	body := struct {
+		LeaseToken   string `json:"fulfillment_lease_token"`
+		LeaseVersion int64  `json:"lease_version"`
+	}{LeaseToken: input.LeaseToken, LeaseVersion: input.LeaseVersion}
+	var output struct {
+		PaymentOrderID string `json:"payment_order_id"`
+		Status         string `json:"fulfillment_status"`
+		AttemptCount   int    `json:"attempt_count"`
+		Lease          *struct {
+			Token     string    `json:"token"`
+			ExpiresAt time.Time `json:"expires_at"`
+			Version   int64     `json:"version"`
+		} `json:"fulfillment_lease"`
+	}
+	if err := c.postFulfillment(ctx, endpoint, input.IdempotencyKey, body, &output); err != nil {
+		return RenewedFulfillmentLease{}, err
+	}
+	if output.PaymentOrderID != input.PaymentOrderID || output.Status != "RUNNING" || output.AttemptCount < 1 ||
+		output.Lease == nil || output.Lease.Token != input.LeaseToken || output.Lease.ExpiresAt.IsZero() || output.Lease.Version <= input.LeaseVersion {
+		return RenewedFulfillmentLease{}, ErrPaymentOrderClientInvalid
+	}
+	return RenewedFulfillmentLease{
+		PaymentOrderID: output.PaymentOrderID,
+		Status:         output.Status,
+		AttemptCount:   output.AttemptCount,
+		LeaseToken:     output.Lease.Token,
+		LeaseExpiresAt: output.Lease.ExpiresAt,
+		LeaseVersion:   output.Lease.Version,
+	}, nil
+}
+
 func (c *HTTPPaymentOrderClient) FailFulfillment(ctx context.Context, input FailFulfillmentInput) (FailedFulfillment, error) {
 	if c == nil || c.client == nil || c.settleBaseURL == "" || !validPaymentIdentifier(input.PaymentOrderID) ||
 		strings.TrimSpace(input.LeaseToken) == "" || !validFailureCode(input.FailureCode) || !validFailureReason(input.FailureReason) || !validIdempotencyKey(input.IdempotencyKey) {
@@ -247,8 +352,14 @@ func mapFulfillmentError(err error) error {
 		return err
 	}
 	switch remote.Code {
-	case "FULFILLMENT_LEASE_HELD", "FULFILLMENT_RESULT_UNCONFIRMED", "STATE_VERSION_CONFLICT":
+	case "FULFILLMENT_LEASE_HELD", "FULFILLMENT_RESULT_UNCONFIRMED", "STATE_VERSION_CONFLICT", "IDEMPOTENCY_IN_PROGRESS":
 		return &SDKError{Code: CodeFulfillmentInProgress, Retryable: true, Cause: remote}
+	case "FULFILLMENT_MODE_MISMATCH":
+		return &SDKError{Code: CodeFulfillmentModeMismatch, Retryable: false, Cause: remote}
+	case "FULFILLMENT_RESULT_CONFLICT":
+		return &SDKError{Code: CodeFulfillmentResultConflict, Retryable: false, Cause: remote}
+	case "FULFILLMENT_LEASE_EXPIRED", "FULFILLMENT_LEASE_INVALID", "FULFILLMENT_MAX_DURATION_EXCEEDED":
+		return &SDKError{Code: CodeFulfillmentLeaseLost, Retryable: remote.Retryable, Cause: remote}
 	default:
 		if remote.Retryable {
 			return &SDKError{Code: CodeAgentPayUnavailable, Retryable: true, Cause: remote}

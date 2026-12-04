@@ -115,6 +115,18 @@ type runtimeConfigDocument struct {
 	EffectiveAt      time.Time                   `json:"effective_at"`
 	TTLSeconds       int                         `json:"ttl_seconds"`
 	MaxStaleSeconds  int                         `json:"max_stale_seconds"`
+	PricingMode      string                      `json:"pricing_mode"`
+	FulfillmentMode  string                      `json:"fulfillment_mode"`
+	PaymentProfile   *runtimePaymentProfile      `json:"payment_profile"`
+}
+
+type runtimePaymentProfile struct {
+	Scheme          string `json:"scheme"`
+	Network         string `json:"network"`
+	AssetAddress    string `json:"asset_address"`
+	ReceiverAddress string `json:"receiver_address"`
+	TransferMethod  string `json:"transfer_method"`
+	PaymentFlow     string `json:"payment_flow"`
 }
 
 func decodeRuntimeConfigResponse(response *http.Response, serviceID string) (RuntimeConfigResult, error) {
@@ -131,6 +143,9 @@ func decodeRuntimeConfigResponse(response *http.Response, serviceID string) (Run
 		document.TTLSeconds < 1 || document.MaxStaleSeconds < document.TTLSeconds || document.MaxStaleSeconds > 300 {
 		return RuntimeConfigResult{}, ErrRuntimeConfigInvalid
 	}
+	if document.Accepts == nil {
+		document.Accepts = []types.PaymentRequirements{}
+	}
 	required := types.PaymentRequired{
 		X402Version: document.X402Version,
 		Resource:    &document.Resource,
@@ -144,6 +159,18 @@ func decodeRuntimeConfigResponse(response *http.Response, serviceID string) (Run
 		ETag:            document.ETag,
 		TTL:             time.Duration(document.TTLSeconds) * time.Second,
 		MaxStale:        time.Duration(document.MaxStaleSeconds) * time.Second,
+		PricingMode:     strings.TrimSpace(document.PricingMode),
+		FulfillmentMode: strings.TrimSpace(document.FulfillmentMode),
+	}
+	if document.PaymentProfile != nil {
+		config.PaymentProfile = &PaymentProfile{
+			Scheme:          strings.TrimSpace(document.PaymentProfile.Scheme),
+			Network:         strings.TrimSpace(document.PaymentProfile.Network),
+			AssetAddress:    strings.TrimSpace(document.PaymentProfile.AssetAddress),
+			ReceiverAddress: strings.TrimSpace(document.PaymentProfile.ReceiverAddress),
+			TransferMethod:  strings.TrimSpace(document.PaymentProfile.TransferMethod),
+			PaymentFlow:     strings.TrimSpace(document.PaymentProfile.PaymentFlow),
+		}
 	}
 	if err := validateRuntimeConfig(config); err != nil {
 		return RuntimeConfigResult{}, err

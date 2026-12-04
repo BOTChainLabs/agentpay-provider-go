@@ -3,6 +3,7 @@ package agentpayprovider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -134,6 +135,206 @@ func TestHTTPPaymentOrderClientFulfillmentLifecycle(t *testing.T) {
 	failed, err := orders.FailFulfillment(context.Background(), FailFulfillmentInput{PaymentOrderID: "ord_1", LeaseToken: "lease_2", FailureCode: "HANDLER_FAILED", FailureReason: "provider handler execution failed", Retryable: true, IdempotencyKey: "fail_1"})
 	if err != nil || failed.Status != "RETRYABLE" || failed.NextRetryAt == nil {
 		t.Fatalf("failed=%+v err=%v", failed, err)
+	}
+}
+
+var _ ReceiptReader = (*HTTPPaymentOrderClient)(nil)
+
+func TestHTTPPaymentOrderClientLoadReceiptSuccess(t *testing.T) {
+	client := httpClientFunc(func(request *http.Request) (*http.Response, error) {
+		if request.Method != http.MethodGet || request.URL.Path != "/agentpay/v1/payment-orders/ord_1/receipt" {
+			t.Fatalf("unexpected receipt request: %s %s", request.Method, request.URL.Path)
+		}
+		if request.Header.Get("X-API-Key") != "ak_read" || request.Header.Get("Accept") != "application/json" {
+			t.Fatalf("unexpected headers: %v", request.Header)
+		}
+		if request.Header.Get("X-Order-Access-Token") != "" {
+			t.Fatalf("provider receipt request must not send payer token: %v", request.Header)
+		}
+		return orderHTTPResponse(http.StatusOK, nil, `{"data":{
+			"receipt_version":"1",
+			"payment_order_id":"ord_1",
+			"payment_identifier":"pay_1",
+			"payer_address":"0x1111111111111111111111111111111111111111",
+			"receiver_address":"0x2222222222222222222222222222222222222222",
+			"amount":"1500000",
+			"asset":"0x3333333333333333333333333333333333333333",
+			"network":"eip155:968",
+			"scheme":"exact",
+			"transfer_method":"permit2",
+			"transaction":"0xabc123",
+			"confirmed_block_number":42001,
+			"paid_at":"2026-12-01T10:20:30Z"
+		}}`), nil
+	})
+	orders, err := NewHTTPPaymentOrderClient("https://agentpay.example/agentpay", "ak_read", client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := orders.LoadReceipt(context.Background(), "ord_1")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	wantPaidAt := time.Date(2026, 12, 1, 10, 20, 30, 0, time.UTC)
+	if receipt.ReceiptVersion != "1" ||
+		receipt.PaymentOrderID != "ord_1" ||
+		receipt.PaymentIdentifier != "pay_1" ||
+		receipt.PayerAddress != "0x1111111111111111111111111111111111111111" ||
+		receipt.ReceiverAddress != "0x2222222222222222222222222222222222222222" ||
+		receipt.Amount != "1500000" ||
+		receipt.Asset != "0x3333333333333333333333333333333333333333" ||
+		receipt.Network != "eip155:968" ||
+		receipt.Scheme != "exact" ||
+		receipt.TransferMethod != "permit2" ||
+		receipt.Transaction != "0xabc123" ||
+		receipt.ConfirmedBlockNumber != 42001 ||
+		!receipt.PaidAt.Equal(wantPaidAt) {
+		t.Fatalf("unexpected receipt: %+v", receipt)
+	}
+}
+
+func TestHTTPPaymentOrderClientLoadReceiptErrors(t *testing.T) {
+	cases := []struct {
+		name          string
+		status        int
+		body          string
+		wantCode      Code
+		wantRetryable bool
+	}{
+		{
+			name:          "not confirmed",
+			status:        http.StatusConflict,
+			body:          `{"error":{"code":"PAYMENT_NOT_CONFIRMED","message":"支付尚未确认","retryable":false}}`,
+			wantCode:      CodePaymentNotConfirmed,
+			wantRetryable: false,
+		},
+		{
+			name:          "integrity disputed",
+			status:        http.StatusConflict,
+			body:          `{"error":{"code":"PAYMENT_INTEGRITY_DISPUTED","message":"支付完整性存在争议","retryable":false}}`,
+			wantCode:      CodePaymentIntegrityDisputed,
+			wantRetryable: false,
+		},
+		{
+			name:          "not found or cross project",
+			status:        http.StatusNotFound,
+			body:          `{"error":{"code":"PAYMENT_ORDER_NOT_FOUND","message":"支付订单不存在","retryable":false}}`,
+			wantCode:      CodePaymentOrderNotFound,
+			wantRetryable: false,
+		},
+		{
+			name:          "invalid api key",
+			status:        http.StatusUnauthorized,
+			body:          `{"error":{"code":"INVALID_API_KEY","message":"API credential 无效","retryable":false}}`,
+			wantCode:      CodeReceiptAccessDenied,
+			wantRetryable: false,
+		},
+		{
+			name:          "insufficient scope for receipt",
+			status:        http.StatusForbidden,
+			body:          `{"error":{"code":"INSUFFICIENT_SCOPE","message":"缺少 agentpay:order:read 权限","retryable":false}}`,
+			wantCode:      CodeInsufficientScope,
+			wantRetryable: false,
+		},
+		{
+			name:          "service unavailable retryable",
+			status:        http.StatusServiceUnavailable,
+			body:          `{"error":{"code":"ORDER_QUERY_UNAVAILABLE","message":"订单查询暂时不可用","retryable":true}}`,
+			wantCode:      CodeAgentPayUnavailable,
+			wantRetryable: true,
+		},
+		{
+			name:          "non-json 401 unauthorized not retryable",
+			status:        http.StatusUnauthorized,
+			body:          `<html>401 Unauthorized</html>`,
+			wantCode:      CodeReceiptAccessDenied,
+			wantRetryable: false,
+		},
+		{
+			name:          "non-json 403 forbidden not retryable",
+			status:        http.StatusForbidden,
+			body:          ``,
+			wantCode:      CodeInsufficientScope,
+			wantRetryable: false,
+		},
+		{
+			name:          "non-json 404 not found not retryable",
+			status:        http.StatusNotFound,
+			body:          `not found`,
+			wantCode:      CodePaymentOrderNotFound,
+			wantRetryable: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := httpClientFunc(func(*http.Request) (*http.Response, error) {
+				return orderHTTPResponse(tc.status, nil, tc.body), nil
+			})
+			orders, err := NewHTTPPaymentOrderClient("https://agentpay.example", "ak_test", client)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = orders.LoadReceipt(context.Background(), "ord_1")
+			var sdkErr *SDKError
+			if !errors.As(err, &sdkErr) {
+				t.Fatalf("expected *SDKError, got %v", err)
+			}
+			if sdkErr.Code != tc.wantCode || sdkErr.Retryable != tc.wantRetryable {
+				t.Fatalf("got code=%s retryable=%v, want code=%s retryable=%v", sdkErr.Code, sdkErr.Retryable, tc.wantCode, tc.wantRetryable)
+			}
+		})
+	}
+}
+
+func TestHTTPPaymentOrderClientLoadReceiptRejectsInvalidInputAndPayload(t *testing.T) {
+	orders, err := NewHTTPPaymentOrderClient("https://agentpay.example", "ak_test", httpClientFunc(func(*http.Request) (*http.Response, error) {
+		return orderHTTPResponse(http.StatusOK, nil, `{"data":{"receipt_version":"1","payment_order_id":"ord_1","payment_identifier":"pay_1","payer_address":"0x1","receiver_address":"0x2","amount":"10","asset":"0x3","network":"eip155:968","scheme":"exact","transfer_method":"permit2","transaction":"0xtx","confirmed_block_number":0,"paid_at":"2026-12-01T10:20:30Z"}}`), nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orders.LoadReceipt(context.Background(), ""); !errors.Is(err, ErrPaymentOrderClientInvalid) {
+		t.Fatalf("expected ErrPaymentOrderClientInvalid for empty id, got %v", err)
+	}
+	if _, err := orders.LoadReceipt(context.Background(), "ord_1:settle"); !errors.Is(err, ErrPaymentOrderClientInvalid) {
+		t.Fatalf("expected ErrPaymentOrderClientInvalid for invalid id, got %v", err)
+	}
+	if _, err := orders.LoadReceipt(context.Background(), "ord_1"); !errors.Is(err, ErrPaymentOrderClientInvalid) {
+		t.Fatalf("expected ErrPaymentOrderClientInvalid for zero block number, got %v", err)
+	}
+}
+
+func TestHTTPPaymentOrderClientLoadReceiptAmountValidation(t *testing.T) {
+	makePayload := func(amount string) string {
+		return `{"data":{"receipt_version":"1","payment_order_id":"ord_1","payment_identifier":"pay_1","payer_address":"0x1","receiver_address":"0x2","amount":"` + amount + `","asset":"0x3","network":"eip155:968","scheme":"exact","transfer_method":"permit2","transaction":"0xtx","confirmed_block_number":12,"paid_at":"2026-12-01T10:20:30Z"}}`
+	}
+
+	for _, bad := range []string{"", "0", "000", "-10", "1.5", "1e6", "abc", "+10"} {
+		t.Run("invalid_"+bad, func(t *testing.T) {
+			orders, err := NewHTTPPaymentOrderClient("https://agentpay.example", "ak_test", httpClientFunc(func(*http.Request) (*http.Response, error) {
+				return orderHTTPResponse(http.StatusOK, nil, makePayload(bad)), nil
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := orders.LoadReceipt(context.Background(), "ord_1"); !errors.Is(err, ErrPaymentOrderClientInvalid) {
+				t.Fatalf("amount %q: expected ErrPaymentOrderClientInvalid, got %v", bad, err)
+			}
+		})
+	}
+
+	// Exceeds int64 max (9223372036854775807), must still be accepted as decimal integer string.
+	largeAmount := "1000000000000000000000000"
+	orders, err := NewHTTPPaymentOrderClient("https://agentpay.example", "ak_test", httpClientFunc(func(*http.Request) (*http.Response, error) {
+		return orderHTTPResponse(http.StatusOK, nil, makePayload(largeAmount)), nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := orders.LoadReceipt(context.Background(), "ord_1")
+	if err != nil || receipt.Amount != largeAmount {
+		t.Fatalf("large amount failed: receipt=%+v err=%v", receipt, err)
 	}
 }
 

@@ -33,9 +33,38 @@ type ConfirmedSettlementReader interface {
 	LoadConfirmedSettlement(context.Context, string) (SettlementResult, error)
 }
 
+// ReceiptReader is a read-only boundary for loading confirmed, undisputed
+// payment facts (GET /v1/payment-orders/{id}/receipt) for reconciliation or
+// refund accounting. It is intentionally separate from ConfirmedSettlementReader
+// and never participates in payment settlement orchestration.
+type ReceiptReader interface {
+	LoadReceipt(context.Context, string) (Receipt, error)
+}
+
+// Receipt is the read-only payment summary derived by AgentPay from a confirmed,
+// undisputed payment order. It is not signed and does not represent an invoice
+// or fulfillment proof.
+type Receipt struct {
+	ReceiptVersion       string    `json:"receipt_version"`
+	PaymentOrderID       string    `json:"payment_order_id"`
+	PaymentIdentifier    string    `json:"payment_identifier"`
+	PayerAddress         string    `json:"payer_address"`
+	ReceiverAddress      string    `json:"receiver_address"`
+	Amount               string    `json:"amount"`
+	Asset                string    `json:"asset"`
+	Network              string    `json:"network"`
+	Scheme               string    `json:"scheme"`
+	TransferMethod       string    `json:"transfer_method"`
+	Transaction          string    `json:"transaction"`
+	ConfirmedBlockNumber int64     `json:"confirmed_block_number"`
+	PaidAt               time.Time `json:"paid_at"`
+}
+
 type PreparePaymentOrderInput struct {
-	ServiceID         string
-	ConfigVersion     int
+	ServiceID     string
+	ConfigVersion int
+	// QuoteID 是动态报价引用；固定价路径留空。服务端 Prepare 会消费报价并写入订单快照。
+	QuoteID           string
 	PaymentIdentifier string
 	PaymentSignature  string
 	Request           RequestBinding
@@ -124,9 +153,13 @@ func (c *HTTPPaymentOrderClient) Prepare(ctx context.Context, input PreparePayme
 		input.Request.Method == "" || input.Request.ResourceURL == "" || len(input.Request.RequestHash) != 64 || input.Request.RequestHashVersion != requestHashVersionV1 || !validAgentAuth(input.AgentAuth) {
 		return PreparedPaymentOrder{}, ErrPaymentOrderClientInvalid
 	}
+	if quoteID := strings.TrimSpace(input.QuoteID); quoteID != "" && !validPaymentIdentifier(quoteID) {
+		return PreparedPaymentOrder{}, ErrPaymentOrderClientInvalid
+	}
 	body := struct {
 		ServiceID         string `json:"service_id"`
 		ConfigVersion     int    `json:"config_version"`
+		QuoteID           string `json:"quote_id,omitempty"`
 		PaymentIdentifier string `json:"payment_identifier"`
 		PaymentSignature  string `json:"payment_signature"`
 		Request           struct {
@@ -136,7 +169,7 @@ func (c *HTTPPaymentOrderClient) Prepare(ctx context.Context, input PreparePayme
 			RequestHashVersion string `json:"request_hash_version"`
 		} `json:"request"`
 		AgentAuth *AgentAuthMetadata `json:"agent_auth,omitempty"`
-	}{ServiceID: input.ServiceID, ConfigVersion: input.ConfigVersion, PaymentIdentifier: input.PaymentIdentifier, PaymentSignature: input.PaymentSignature, AgentAuth: input.AgentAuth}
+	}{ServiceID: input.ServiceID, ConfigVersion: input.ConfigVersion, QuoteID: strings.TrimSpace(input.QuoteID), PaymentIdentifier: input.PaymentIdentifier, PaymentSignature: input.PaymentSignature, AgentAuth: input.AgentAuth}
 	body.Request.Method = input.Request.Method
 	body.Request.ResourceURL = input.Request.ResourceURL
 	body.Request.RequestHash = input.Request.RequestHash
@@ -274,6 +307,119 @@ func (c *HTTPPaymentOrderClient) LoadConfirmedSettlement(ctx context.Context, pa
 	}, nil
 }
 
+// LoadReceipt reads the confirmed, undisputed payment receipt for an existing
+// order via GET /v1/payment-orders/{id}/receipt. It requires a project API key
+// with the agentpay:order:read scope and is intended for background
+// reconciliation or refund accounting rather than settlement orchestration.
+func (c *HTTPPaymentOrderClient) LoadReceipt(ctx context.Context, paymentOrderID string) (Receipt, error) {
+	if c == nil || c.client == nil || c.settleBaseURL == "" || !validPaymentIdentifier(paymentOrderID) {
+		return Receipt{}, ErrPaymentOrderClientInvalid
+	}
+	endpoint, err := url.JoinPath(c.settleBaseURL, paymentOrderID, "receipt")
+	if err != nil {
+		return Receipt{}, fmt.Errorf("%w: %v", ErrPaymentOrderClientInvalid, err)
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return Receipt{}, fmt.Errorf("%w: %v", ErrPaymentOrderClientInvalid, err)
+	}
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("X-API-Key", c.apiKey)
+	response, err := doWithoutRedirect(c.client, request)
+	if err != nil {
+		return Receipt{}, &SDKError{Code: CodeAgentPayUnavailable, Retryable: true, Cause: err}
+	}
+	defer response.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(response.Body, maxPaymentOrderResponseBytes+1))
+	if err != nil || len(raw) > maxPaymentOrderResponseBytes {
+		return Receipt{}, &SDKError{Code: CodeAgentPayUnavailable, Retryable: true, Cause: err}
+	}
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return Receipt{}, mapReceiptError(response.StatusCode, decodeOrderAPIError(response.StatusCode, raw))
+	}
+	var envelope struct {
+		Data Receipt `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return Receipt{}, ErrPaymentOrderClientInvalid
+	}
+	receipt := Receipt{
+		ReceiptVersion:       strings.TrimSpace(envelope.Data.ReceiptVersion),
+		PaymentOrderID:       strings.TrimSpace(envelope.Data.PaymentOrderID),
+		PaymentIdentifier:    strings.TrimSpace(envelope.Data.PaymentIdentifier),
+		PayerAddress:         strings.TrimSpace(envelope.Data.PayerAddress),
+		ReceiverAddress:      strings.TrimSpace(envelope.Data.ReceiverAddress),
+		Amount:               strings.TrimSpace(envelope.Data.Amount),
+		Asset:                strings.TrimSpace(envelope.Data.Asset),
+		Network:              strings.TrimSpace(envelope.Data.Network),
+		Scheme:               strings.TrimSpace(envelope.Data.Scheme),
+		TransferMethod:       strings.TrimSpace(envelope.Data.TransferMethod),
+		Transaction:          strings.TrimSpace(envelope.Data.Transaction),
+		ConfirmedBlockNumber: envelope.Data.ConfirmedBlockNumber,
+		PaidAt:               envelope.Data.PaidAt.UTC(),
+	}
+	if receipt.ReceiptVersion == "" || receipt.PaymentOrderID != paymentOrderID ||
+		receipt.PaymentIdentifier == "" || receipt.PayerAddress == "" || receipt.ReceiverAddress == "" ||
+		!validPositiveDecimalInteger(receipt.Amount) || receipt.Asset == "" || receipt.Network == "" ||
+		receipt.Scheme == "" || receipt.TransferMethod == "" || receipt.Transaction == "" ||
+		receipt.ConfirmedBlockNumber <= 0 || receipt.PaidAt.IsZero() {
+		return Receipt{}, ErrPaymentOrderClientInvalid
+	}
+	return receipt, nil
+}
+
+func mapReceiptError(status int, err error) error {
+	remote, ok := err.(*SDKError)
+	if !ok {
+		return err
+	}
+	switch remote.Code {
+	case CodePaymentNotConfirmed:
+		return &SDKError{Code: CodePaymentNotConfirmed, Retryable: false, Cause: remote}
+	case CodePaymentIntegrityDisputed:
+		return &SDKError{Code: CodePaymentIntegrityDisputed, Retryable: false, Cause: remote}
+	case CodePaymentOrderNotFound:
+		return &SDKError{Code: CodePaymentOrderNotFound, Retryable: false, Cause: remote}
+	case CodeInsufficientScope:
+		return &SDKError{Code: CodeInsufficientScope, Retryable: false, Cause: remote}
+	case "INVALID_API_KEY", "ORDER_ACCESS_DENIED", "ORDER_ACCESS_REQUIRED", "ORDER_ACCESS_EXPIRED":
+		return &SDKError{Code: CodeReceiptAccessDenied, Retryable: false, Cause: remote}
+	}
+	if remote.Retryable {
+		return &SDKError{Code: CodeAgentPayUnavailable, Retryable: true, Cause: remote}
+	}
+	switch status {
+	case http.StatusUnauthorized:
+		return &SDKError{Code: CodeReceiptAccessDenied, Retryable: false, Cause: remote}
+	case http.StatusForbidden:
+		return &SDKError{Code: CodeInsufficientScope, Retryable: false, Cause: remote}
+	case http.StatusNotFound:
+		return &SDKError{Code: CodePaymentOrderNotFound, Retryable: false, Cause: remote}
+	default:
+		if status >= http.StatusInternalServerError {
+			return &SDKError{Code: CodeAgentPayUnavailable, Retryable: true, Cause: remote}
+		}
+		return remote
+	}
+}
+
+func validPositiveDecimalInteger(value string) bool {
+	if value == "" {
+		return false
+	}
+	nonZero := false
+	for i := 0; i < len(value); i++ {
+		ch := value[i]
+		if ch < '0' || ch > '9' {
+			return false
+		}
+		if ch != '0' {
+			nonZero = true
+		}
+	}
+	return nonZero
+}
+
 func (c *HTTPPaymentOrderClient) post(ctx context.Context, endpoint, idempotencyKey string, body any, expectedStatus int, output any) error {
 	status, _, err := c.postStatus(ctx, endpoint, idempotencyKey, body, output)
 	if err != nil {
@@ -344,6 +490,18 @@ func mapOrderError(err error, prepare bool) error {
 		// 这些冲突不代表付款失败，而是另一个同订单请求尚在推进。SDK 的上层
 		// 必须查询/重试原订单，绝不能生成新的 PAYMENT-SIGNATURE。
 		return &SDKError{Code: CodeSettlementInProgress, Retryable: true, Cause: remote}
+	}
+	if prepare {
+		switch remote.Code {
+		case CodeQuoteExpired:
+			return &SDKError{Code: CodeQuoteExpired, Retryable: false, Cause: remote}
+		case CodeQuoteNotFound:
+			return &SDKError{Code: CodeQuoteNotFound, Retryable: false, Cause: remote}
+		case CodeQuoteAlreadyConsumed:
+			return &SDKError{Code: CodeQuoteAlreadyConsumed, Retryable: false, Cause: remote}
+		case CodeQuoteBindingMismatch, "QUOTE_NONCE_MISMATCH", "QUOTE_CROSS_MOUNT_REJECTED":
+			return &SDKError{Code: CodeQuoteBindingMismatch, Retryable: false, Cause: remote}
+		}
 	}
 	if remote.Retryable {
 		return &SDKError{Code: CodeAgentPayUnavailable, Retryable: true, Cause: remote}
