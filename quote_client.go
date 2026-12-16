@@ -22,6 +22,9 @@ const (
 	quoteNonceAlgorithm  = "agentpay-quote-nonce-v0"
 )
 
+// QuoteExpiresAtHeader 是动态 402 的响应头，值为同次权威报价的 UTC RFC3339 截止时间，保留小数秒。
+const QuoteExpiresAtHeader = "X-AgentPay-Quote-Expires-At"
+
 // BusinessPricer 由 Gateway / Provider 业务实现：在请求已绑定后给出资产最小单位金额。
 // Bind 已恢复 Body，回调可读与摘要相同的请求字节；返回值必须是资产最小单位十进制整数字符串。
 type BusinessPricer func(ctx context.Context, request *http.Request, binding RequestBinding) (amountAtomic string, err error)

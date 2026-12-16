@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/x402-foundation/x402/go/v2/types"
 )
@@ -36,7 +37,7 @@ func (p *Provider) Middleware(next http.Handler) http.Handler {
 		}
 		switch decision.Kind {
 		case DecisionChallenge:
-			writeChallenge(writer, decision.PaymentRequired)
+			writeChallenge(writer, decision.PaymentRequired, time.Time{})
 		case DecisionPaymentRetry:
 			// 付款载荷只保存在当前请求上下文，避免它进入日志或长期缓存。
 			ctx := context.WithValue(request.Context(), paymentRetryContextKey{}, *decision.PaymentRetry)
@@ -53,7 +54,7 @@ func PaymentRetryFromContext(ctx context.Context) (PaymentRetry, bool) {
 	return retry, ok
 }
 
-func writeChallenge(writer http.ResponseWriter, required types.PaymentRequired) {
+func writeChallenge(writer http.ResponseWriter, required types.PaymentRequired, quoteExpiresAt time.Time) {
 	header, err := EncodePaymentRequired(required)
 	if err != nil {
 		writeError(writer, classifyError(err))
@@ -61,6 +62,9 @@ func writeChallenge(writer http.ResponseWriter, required types.PaymentRequired) 
 	}
 	// 402 响应包含支付条件且可能随配置变化，禁止中间缓存复用旧收款规则。
 	writer.Header().Set(PaymentRequiredHeader, header)
+	if !quoteExpiresAt.IsZero() {
+		writer.Header().Set(QuoteExpiresAtHeader, quoteExpiresAt.UTC().Format(time.RFC3339Nano))
+	}
 	writer.Header().Set("Cache-Control", "no-store")
 	writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	writer.WriteHeader(http.StatusPaymentRequired)
