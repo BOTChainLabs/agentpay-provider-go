@@ -35,6 +35,9 @@ func TestMiddlewareWritesOfficialCompatible402(t *testing.T) {
 	if recorder.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("402 must not be cached: %q", recorder.Header().Get("Cache-Control"))
 	}
+	if got := recorder.Result().Header.Get(QuoteExpiresAtHeader); got != "" {
+		t.Fatalf("unexpected quote expiry on fixed-price challenge: %q", got)
+	}
 	client := x402http.Newx402HTTPClient(x402.Newx402Client())
 	decoded, err := client.GetPaymentRequiredResponse(map[string]string{PaymentRequiredHeader: recorder.Header().Get(PaymentRequiredHeader)}, nil)
 	if err != nil || decoded.X402Version != 2 || decoded.Accepts[0].Extra["paymentFlow"] != "upfront" {

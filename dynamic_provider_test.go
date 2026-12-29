@@ -16,44 +16,60 @@ import (
 
 func TestDynamicProviderChallengeUsesQuoteNotRuntimeAmount(t *testing.T) {
 	quotes := NewMemoryQuoteClient()
+	quoteTime := time.Date(2026, 11, 30, 20, 0, 0, 123456000, time.FixedZone("UTC+8", 8*60*60))
+	quotes.Now = func() time.Time { return quoteTime }
 	config := orchestrationConfig()
 	config.PaymentRequired.Accepts[0].Amount = "1" // 当前 Runtime Config 金额不得进入动态 402
 	provider := DynamicProvider{
 		Configs: runtimeConfigLoaderFunc(func(context.Context) (RuntimeConfig, error) { return config, nil }),
 		Quotes:  quotes,
 		Binder:  RequestBinder{},
+		Now:     func() time.Time { return quoteTime.Add(7 * time.Second) },
 		Price: func(context.Context, *http.Request, RequestBinding) (string, error) {
 			return "250000", nil
 		},
 	}
-	handler := provider.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		t.Fatal("next must not run on unpaid challenge")
-	}))
-	request := httptest.NewRequest(http.MethodPost, "https://provider.example/research", strings.NewReader(`{"budget":"high"}`))
-	request.Header.Set("Content-Type", "application/json")
-	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, request)
-	if recorder.Code != http.StatusPaymentRequired {
-		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
-	}
-	raw, err := base64.StdEncoding.DecodeString(recorder.Header().Get(PaymentRequiredHeader))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var required types.PaymentRequired
-	if err := json.Unmarshal(raw, &required); err != nil {
-		t.Fatal(err)
-	}
-	if required.Accepts[0].Amount != "250000" {
-		t.Fatalf("dynamic challenge must use quoted amount, got %q", required.Accepts[0].Amount)
-	}
-	quoteID, _ := required.Accepts[0].Extra[QuoteIDExtraKey].(string)
-	if quoteID == "" || required.Accepts[0].Extra[Permit2NonceExtraKey] == nil {
-		t.Fatalf("challenge missing quote binding extras: %+v", required.Accepts[0].Extra)
-	}
-	body, err := io.ReadAll(request.Body)
-	if err != nil || string(body) != `{"budget":"high"}` {
-		t.Fatalf("challenge must restore body: %q err=%v", body, err)
+	for _, ttl := range []time.Duration{75 * time.Second, 5 * time.Minute} {
+		t.Run(ttl.String(), func(t *testing.T) {
+			quotes.TTL = ttl
+			request := httptest.NewRequest(http.MethodPost, "https://provider.example/research", strings.NewReader(`{"budget":"high"}`))
+			request.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			provider.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Fatal("next must not run on unpaid challenge")
+			})).ServeHTTP(recorder, request)
+			response := recorder.Result()
+			defer response.Body.Close()
+			if response.StatusCode != http.StatusPaymentRequired {
+				t.Fatalf("status=%d body=%s", response.StatusCode, recorder.Body.String())
+			}
+			raw, err := base64.StdEncoding.DecodeString(response.Header.Get(PaymentRequiredHeader))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var required types.PaymentRequired
+			if err := json.Unmarshal(raw, &required); err != nil {
+				t.Fatal(err)
+			}
+			if required.Accepts[0].Amount != "250000" {
+				t.Fatalf("dynamic challenge must use quoted amount, got %q", required.Accepts[0].Amount)
+			}
+			quoteID, _ := required.Accepts[0].Extra[QuoteIDExtraKey].(string)
+			if quoteID == "" || required.Accepts[0].Extra[Permit2NonceExtraKey] == nil {
+				t.Fatalf("challenge missing quote binding extras: %+v", required.Accepts[0].Extra)
+			}
+			quote, err := quotes.GetQuote(request.Context(), quoteID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := response.Header.Get("X-AgentPay-Quote-Expires-At"), quote.ExpiresAt.UTC().Format(time.RFC3339Nano); got != want {
+				t.Fatalf("quote %s expiry header = %q, want %q", quoteID, got, want)
+			}
+			body, err := io.ReadAll(request.Body)
+			if err != nil || string(body) != `{"budget":"high"}` {
+				t.Fatalf("challenge must restore body: %q err=%v", body, err)
+			}
+		})
 	}
 }
 
@@ -97,43 +113,49 @@ func TestDynamicProviderRejectsMismatchedOrExpiredQuoteBeforeChallenge(t *testin
 		ResourceURL: config.PaymentRequired.Resource.URL, PaymentRequired: required,
 	}
 
-	t.Run("amount mismatch", func(t *testing.T) {
-		bad := cloneAuthoritativeQuote(base)
-		bad.PaymentRequired.Accepts[0].Amount = "1"
-		provider := DynamicProvider{
-			Configs: runtimeConfigLoaderFunc(func(context.Context) (RuntimeConfig, error) { return config, nil }),
-			Quotes:  scriptedQuoteClient{create: bad},
-			Binder:  RequestBinder{},
-			Now:     func() time.Time { return now },
-			Price:   func(context.Context, *http.Request, RequestBinding) (string, error) { return "250000", nil },
-		}
-		recorder := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, "https://provider.example/research", strings.NewReader(`{"budget":"high"}`))
-		req.Header.Set("Content-Type", "application/json")
-		provider.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-			t.Fatal("next must not run")
-		})).ServeHTTP(recorder, req)
-		assertErrorCode(t, recorder, http.StatusBadRequest, CodeQuoteBindingMismatch, false)
-	})
-
-	t.Run("expired", func(t *testing.T) {
-		expired := cloneAuthoritativeQuote(base)
-		expired.ExpiresAt = now
-		provider := DynamicProvider{
-			Configs: runtimeConfigLoaderFunc(func(context.Context) (RuntimeConfig, error) { return config, nil }),
-			Quotes:  scriptedQuoteClient{create: expired},
-			Binder:  RequestBinder{},
-			Now:     func() time.Time { return now },
-			Price:   func(context.Context, *http.Request, RequestBinding) (string, error) { return "250000", nil },
-		}
-		recorder := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, "https://provider.example/research", strings.NewReader(`{"budget":"high"}`))
-		req.Header.Set("Content-Type", "application/json")
-		provider.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-			t.Fatal("next must not run")
-		})).ServeHTTP(recorder, req)
-		assertErrorCode(t, recorder, http.StatusBadRequest, CodeQuoteExpired, false)
-	})
+	for _, tc := range []struct {
+		name   string
+		change func(*AuthoritativeQuote)
+		code   Code
+	}{
+		{
+			name:   "amount mismatch",
+			change: func(quote *AuthoritativeQuote) { quote.PaymentRequired.Accepts[0].Amount = "1" },
+			code:   CodeQuoteBindingMismatch,
+		},
+		{
+			name:   "expired",
+			change: func(quote *AuthoritativeQuote) { quote.ExpiresAt = now },
+			code:   CodeQuoteExpired,
+		},
+		{
+			name:   "missing expiry",
+			change: func(quote *AuthoritativeQuote) { quote.ExpiresAt = time.Time{} },
+			code:   CodeQuoteClientInvalid,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			quote := cloneAuthoritativeQuote(base)
+			tc.change(&quote)
+			provider := DynamicProvider{
+				Configs: runtimeConfigLoaderFunc(func(context.Context) (RuntimeConfig, error) { return config, nil }),
+				Quotes:  scriptedQuoteClient{create: quote},
+				Binder:  RequestBinder{},
+				Now:     func() time.Time { return now },
+				Price:   func(context.Context, *http.Request, RequestBinding) (string, error) { return "250000", nil },
+			}
+			recorder := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "https://provider.example/research", strings.NewReader(`{"budget":"high"}`))
+			req.Header.Set("Content-Type", "application/json")
+			provider.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Fatal("next must not run")
+			})).ServeHTTP(recorder, req)
+			assertErrorCode(t, recorder, http.StatusBadRequest, tc.code, false)
+			if got := recorder.Result().Header.Get(QuoteExpiresAtHeader); got != "" {
+				t.Fatalf("unexpected quote expiry on error: %q", got)
+			}
+		})
+	}
 }
 
 func TestDynamicProviderFirstChallengeFromPerRequestRuntimeConfig(t *testing.T) {
@@ -237,5 +259,8 @@ func TestDynamicProviderPassesParsedRetry(t *testing.T) {
 	handler.ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusNoContent {
 		t.Fatalf("status=%d", recorder.Code)
+	}
+	if got := recorder.Result().Header.Get(QuoteExpiresAtHeader); got != "" {
+		t.Fatalf("unexpected quote expiry on signed retry: %q", got)
 	}
 }

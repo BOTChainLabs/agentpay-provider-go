@@ -5,8 +5,6 @@ import (
 	"net/http"
 	"strings"
 	"time"
-
-	"github.com/x402-foundation/x402/go/v2/types"
 )
 
 // DynamicProvider 走逐请求报价挑战：402 的金额与绑定字段来自权威报价，而不是
@@ -43,7 +41,8 @@ func NewHTTPDynamicProvider(baseURL, serviceID, apiKey string, client HTTPClient
 	return &DynamicProvider{Configs: cache, Quotes: quotes, Binder: RequestBinder{}, Price: price}, cache, nil
 }
 
-// Middleware 未签名时：Bind → 业务定价 → CreateQuote → 402；已签名时解析重试并交给下游 Settle。
+// Middleware 未签名时创建权威报价，并在 402 返回支付挑战和报价截止时间。
+// 已签名时解析重试并交给下游 Settle。
 func (p DynamicProvider) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if next == nil || p.Configs == nil || p.Quotes == nil || p.Price == nil {
@@ -65,43 +64,43 @@ func (p DynamicProvider) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(writer, request.WithContext(ctx))
 			return
 		}
-		required, err := p.challenge(request)
+		quote, err := p.challenge(request)
 		if err != nil {
 			writeError(writer, classifyError(err))
 			return
 		}
-		writeChallenge(writer, required)
+		writeChallenge(writer, quote.PaymentRequired, quote.ExpiresAt)
 	})
 }
 
-func (p DynamicProvider) challenge(request *http.Request) (types.PaymentRequired, error) {
+func (p DynamicProvider) challenge(request *http.Request) (AuthoritativeQuote, error) {
 	config, err := p.Configs.LoadRuntimeConfig(request.Context())
 	if err != nil {
-		return types.PaymentRequired{}, err
+		return AuthoritativeQuote{}, err
 	}
 	if strings.TrimSpace(config.ServiceID) == "" || config.ConfigVersion < 1 || config.PaymentRequired.Resource == nil ||
 		strings.TrimSpace(config.PaymentRequired.Resource.URL) == "" {
-		return types.PaymentRequired{}, ErrRuntimeConfigInvalid
+		return AuthoritativeQuote{}, ErrRuntimeConfigInvalid
 	}
 	// 生产动态服务必须是 PER_REQUEST；单测仍可用带 accepts 的固定价文档当模板。
 	if config.PricingMode != "" && !isPerRequestRuntimeConfig(config) {
-		return types.PaymentRequired{}, ErrRuntimeConfigInvalid
+		return AuthoritativeQuote{}, ErrRuntimeConfigInvalid
 	}
 	template, err := paymentRequiredTemplateForQuote(config)
 	if err != nil {
-		return types.PaymentRequired{}, err
+		return AuthoritativeQuote{}, err
 	}
 	resourceURL := strings.TrimSpace(config.PaymentRequired.Resource.URL)
 	binding, err := p.Binder.Bind(request, config.ServiceID, config.ConfigVersion, resourceURL)
 	if err != nil {
-		return types.PaymentRequired{}, err
+		return AuthoritativeQuote{}, err
 	}
 	amount, err := p.Price(request.Context(), request, binding)
 	if err != nil {
-		return types.PaymentRequired{}, err
+		return AuthoritativeQuote{}, err
 	}
 	if !validAtomicAmount(amount) {
-		return types.PaymentRequired{}, ErrQuoteClientInvalid
+		return AuthoritativeQuote{}, ErrQuoteClientInvalid
 	}
 	input := CreateQuoteInput{
 		ServiceID:          config.ServiceID,
@@ -115,16 +114,16 @@ func (p DynamicProvider) challenge(request *http.Request) (types.PaymentRequired
 	}
 	quote, err := p.Quotes.CreateQuote(request.Context(), input)
 	if err != nil {
-		return types.PaymentRequired{}, err
+		return AuthoritativeQuote{}, err
 	}
 	// 不信任 QuoteClient 实现：发出 402 前复用条款校验，并拒绝已过期报价。
 	if err := validateAuthoritativeQuote(quote, input); err != nil {
-		return types.PaymentRequired{}, err
+		return AuthoritativeQuote{}, err
 	}
 	if err := ensureQuoteNotExpiredForChallenge(quote, p.now()); err != nil {
-		return types.PaymentRequired{}, err
+		return AuthoritativeQuote{}, err
 	}
-	return quote.PaymentRequired, nil
+	return quote, nil
 }
 
 func (p DynamicProvider) now() time.Time {
